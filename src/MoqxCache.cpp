@@ -10,8 +10,6 @@
 #include "MoqxCache.h"
 #include "relay/NullConsumers.h"
 #include <algorithm>
-#include <folly/coro/Invoke.h>
-#include <folly/coro/Promise.h>
 #include <folly/logging/xlog.h>
 #include <iterator>
 #include <moxygen/MoQTrackProperties.h>
@@ -426,26 +424,31 @@ public:
 
   // FETCH_OK waits on this until the fetch has something to send, so a miss
   // that upstream refuses can still be answered with FETCH_ERROR.
-  folly::coro::Future<folly::Expected<folly::Unit, FetchError>> holdOk() {
-    auto [promise, future] =
-        folly::coro::makePromiseContract<folly::Expected<folly::Unit, FetchError>>();
-    okGate_ = std::move(promise);
-    return std::move(future);
-  }
+  folly::coro::Task<void> okDecided() { co_await okDecided_; }
 
   // Returns true only for the call that let FETCH_OK go.
-  bool releaseOk() { return okGate_.valid() && okGate_.trySetValue(folly::unit); }
+  bool releaseOk() {
+    if (okDecided_.ready()) {
+      return false;
+    }
+    okDecided_.post();
+    return true;
+  }
 
   void refuse(FetchError error) {
-    if (okGate_.valid()) {
-      okGate_.trySetValue(folly::makeUnexpected(std::move(error)));
+    if (!okDecided_.ready()) {
+      refusal_ = std::move(error);
+      okDecided_.post();
     }
   }
+
+  std::optional<FetchError> takeRefusal() { return std::exchange(refusal_, std::nullopt); }
 
 private:
   folly::CancellationSource source_;
   std::shared_ptr<Publisher::FetchHandle> upstreamFetchHandle_;
-  folly::coro::Promise<folly::Expected<folly::Unit, FetchError>> okGate_;
+  folly::coro::Baton okDecided_;
+  std::optional<FetchError> refusal_;
 };
 
 folly::Expected<folly::Unit, MoQPublishError>
@@ -1481,53 +1484,30 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetch(
         okEnd.endLocation,
         track->extensions
     });
-    auto ok = fetchHandle->holdOk();
     auto requestID = fetch.requestID;
     co_withExecutor(
         co_await folly::coro::co_current_executor,
         folly::coro::co_withCancellation(
             fetchHandle->getToken(),
-            folly::coro::co_invoke(
-                [this,
-                 requestID,
-                 fetchHandle,
-                 fetch = std::move(fetch),
-                 track,
-                 consumer = std::move(consumer),
-                 upstream = std::move(upstream)]() mutable -> folly::coro::Task<void> {
-                  auto res = co_await folly::coro::co_awaitTry(fetchImpl(
-                      fetchHandle,
-                      std::move(fetch),
-                      std::move(track),
-                      std::move(consumer),
-                      std::move(upstream)
-                  ));
-                  // Both are no-ops once FETCH_OK has gone; a later failure
-                  // resets the stream instead.
-                  if (res.hasException()) {
-                    fetchHandle->refuse(FetchError{
-                        requestID,
-                        FetchErrorCode::INTERNAL_ERROR,
-                        res.exception().what().toStdString()
-                    });
-                  } else if (res->hasError()) {
-                    fetchHandle->refuse(std::move(res->error()));
-                  } else {
-                    fetchHandle->releaseOk();
-                  }
-                }
+            fetchHoldingOk(
+                fetchHandle,
+                std::move(fetch),
+                track,
+                std::move(consumer),
+                std::move(upstream)
             )
         )
-    ).start();
-    auto okResult = co_await folly::coro::co_awaitTry(std::move(ok));
-    if (okResult.hasException()) {
-      XLOG(DBG1) << "Fetch cancelled before FETCH_OK";
+    )
+        .start();
+    auto token = co_await folly::coro::co_current_cancellation_token;
+    folly::CancellationCallback cancelWait(token, [fetchHandle, requestID] {
+      fetchHandle->refuse(FetchError{requestID, FetchErrorCode::CANCELLED, "Fetch cancelled"});
       fetchHandle->fetchCancel();
-      co_yield folly::coro::co_error(std::move(okResult.exception()));
-    }
-    if (okResult->hasError()) {
-      XLOG(DBG1) << "Fetch refused before FETCH_OK err=" << okResult->error().reasonPhrase;
-      co_return folly::makeUnexpected(std::move(okResult->error()));
+    });
+    co_await fetchHandle->okDecided();
+    if (auto refusal = fetchHandle->takeRefusal()) {
+      XLOG(DBG1) << "Fetch refused before FETCH_OK err=" << refusal->reasonPhrase;
+      co_return folly::makeUnexpected(std::move(*refusal));
     }
     co_return fetchHandle;
   } else {
@@ -1539,6 +1519,34 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetch(
         std::move(consumer),
         std::move(upstream)
     );
+  }
+}
+
+folly::coro::Task<void> MoqxCache::fetchHoldingOk(
+    std::shared_ptr<FetchHandle> fetchHandle,
+    Fetch fetch,
+    std::shared_ptr<CacheTrack> track,
+    std::shared_ptr<FetchConsumer> consumer,
+    std::shared_ptr<Publisher> upstream
+) {
+  auto requestID = fetch.requestID;
+  auto res = co_await folly::coro::co_awaitTry(fetchImpl(
+      fetchHandle,
+      std::move(fetch),
+      std::move(track),
+      std::move(consumer),
+      std::move(upstream)
+  ));
+  // Both are no-ops once FETCH_OK has gone; a later failure resets the stream
+  // instead.
+  if (res.hasException()) {
+    fetchHandle->refuse(
+        FetchError{requestID, FetchErrorCode::INTERNAL_ERROR, res.exception().what().toStdString()}
+    );
+  } else if (res->hasError()) {
+    fetchHandle->refuse(std::move(res->error()));
+  } else {
+    fetchHandle->releaseOk();
   }
 }
 
