@@ -1540,9 +1540,8 @@ folly::coro::Task<void> MoqxCache::fetchHoldingOk(
   // Both are no-ops once FETCH_OK has gone; a later failure resets the stream
   // instead.
   if (res.hasException()) {
-    fetchHandle->refuse(
-        FetchError{requestID, FetchErrorCode::INTERNAL_ERROR, res.exception().what().toStdString()}
-    );
+    XLOG(ERR) << "Fetch failed before FETCH_OK ex=" << res.exception().what();
+    fetchHandle->refuse(FetchError{requestID, FetchErrorCode::INTERNAL_ERROR, "Fetch failed"});
   } else if (res->hasError()) {
     fetchHandle->refuse(std::move(res->error()));
   } else {
@@ -1724,6 +1723,10 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
     } else {
       co_return nullptr;
     }
+  }
+  if (fetchHandle && fetchHandle->releaseOk()) {
+    // Nothing was sent: let FETCH_OK go out ahead of the end of the fetch.
+    co_await folly::coro::co_reschedule_on_current_executor;
   }
   // Call endOfFetch if we didn't serve an object with fin=true
   if (!(lastObject && servedOneObject)) {
