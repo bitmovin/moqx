@@ -1484,9 +1484,9 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetch(
         okEnd.endLocation,
         track->extensions
     });
-    auto requestID = fetch.requestID;
+    auto executor = co_await folly::coro::co_current_executor;
     co_withExecutor(
-        co_await folly::coro::co_current_executor,
+        executor,
         folly::coro::co_withCancellation(
             fetchHandle->getToken(),
             fetchHoldingOk(
@@ -1499,11 +1499,15 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetch(
         )
     )
         .start();
+    // A cancel runs on the canceller's thread: hand it to the fill's executor. The fill
+    // then decides, once it is done with the consumer.
     auto token = co_await folly::coro::co_current_cancellation_token;
-    folly::CancellationCallback cancelWait(token, [fetchHandle, requestID] {
-      fetchHandle->refuse(FetchError{requestID, FetchErrorCode::CANCELLED, "Fetch cancelled"});
-      fetchHandle->fetchCancel();
-    });
+    folly::CancellationCallback cancelWait(
+        token,
+        [exec = folly::getKeepAliveToken(executor), fetchHandle] {
+          exec->add([fetchHandle] { fetchHandle->fetchCancel(); });
+        }
+    );
     co_await fetchHandle->okDecided();
     if (auto refusal = fetchHandle->takeRefusal()) {
       XLOG(DBG1) << "Fetch refused before FETCH_OK err=" << refusal->reasonPhrase;
@@ -1530,6 +1534,7 @@ folly::coro::Task<void> MoqxCache::fetchHoldingOk(
     std::shared_ptr<Publisher> upstream
 ) {
   auto requestID = fetch.requestID;
+  auto token = co_await folly::coro::co_current_cancellation_token;
   auto res = co_await folly::coro::co_awaitTry(fetchImpl(
       fetchHandle,
       std::move(fetch),
@@ -1537,13 +1542,16 @@ folly::coro::Task<void> MoqxCache::fetchHoldingOk(
       std::move(consumer),
       std::move(upstream)
   ));
-  // Both are no-ops once FETCH_OK has gone; a later failure resets the stream
-  // instead.
+  // Decided only here, once the fill is done with the consumer, so a caller that is
+  // refused can let the consumer go. Each is a no-op once FETCH_OK has gone; a later
+  // failure resets the stream instead.
   if (res.hasException()) {
-    XLOG(ERR) << "Fetch failed before FETCH_OK ex=" << res.exception().what();
+    XLOG(ERR) << "Fetch failed ex=" << res.exception().what();
     fetchHandle->refuse(FetchError{requestID, FetchErrorCode::INTERNAL_ERROR, "Fetch failed"});
   } else if (res->hasError()) {
     fetchHandle->refuse(std::move(res->error()));
+  } else if (token.isCancellationRequested()) {
+    fetchHandle->refuse(FetchError{requestID, FetchErrorCode::CANCELLED, "Fetch cancelled"});
   } else {
     fetchHandle->releaseOk();
   }
@@ -1646,12 +1654,10 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
       continue;
     }
 
-    if (fetchHandle && fetchHandle->releaseOk()) {
-      // Let FETCH_OK go out ahead of the first object, then look again, since
-      // the cache can change while this waits.
-      co_await folly::coro::co_reschedule_on_current_executor;
-      cachedNow = now();
-      continue;
+    if (fetchHandle) {
+      // Something is about to go out, so FETCH_OK can. No pause before publishing:
+      // the pin keeps the group, but TTL expiry can still free the entry.
+      fetchHandle->releaseOk();
     }
 
     XLOG(DBG1) << "publish HIT for {" << current.group << "," << current.object << "}";
@@ -1724,7 +1730,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
       co_return nullptr;
     }
   }
-  if (fetchHandle && fetchHandle->releaseOk()) {
+  if (fetchHandle && !token.isCancellationRequested() && fetchHandle->releaseOk()) {
     // Nothing was sent: let FETCH_OK go out ahead of the end of the fetch.
     co_await folly::coro::co_reschedule_on_current_executor;
   }
