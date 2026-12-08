@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <folly/coro/Collect.h>
 #include <folly/coro/GtestHelpers.h>
+#include <folly/coro/Invoke.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/logging/xlog.h>
@@ -741,10 +742,11 @@ CO_TEST_F(MoqxCacheTest, TestFetchOnLiveTrackPastLargest) {
   populateCacheRange({0, 0}, {0, 1});
   auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
 
+  // The cached object goes out before fetch() returns.
+  expectFetchObjects({0, 0}, {0, 1}, false);
   auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 10}), trackingConsumer_, upstream_);
   EXPECT_TRUE(res.hasValue());
   EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 1}));
-  expectFetchObjects({0, 0}, {0, 1}, false);
 }
 
 CO_TEST_F(MoqxCacheTest, TestFetchEndBeyondEndOfTrack) {
@@ -878,8 +880,9 @@ CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgressMiddle) {
 
 CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgressError) {
   // Test case for fetch waiting for a fetch in progress.  The fetcher
-  // receives a reset and the waiter gets a miss and goes upstream.
-  // FETCH_OK is sent immediately.
+  // receives a reset after upstream accepted it, so its FETCH_OK stands.  The
+  // waiter gets a miss and goes upstream, which refuses it before it has sent
+  // anything, so it gets that error rather than a FETCH_OK with no data.
   populateCacheRange({0, 9}, {0, 10});
   {
     InSequence enforceOrder;
@@ -888,7 +891,8 @@ CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgressError) {
         .thenTry([this](auto) {
           upstreamFetchConsumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
         });
-    expectUpstreamFetch(FetchError{0, FetchErrorCode::INTERNAL_ERROR, "borked"});
+    // Its own code, so the waiter is seen to get this refusal and not the reset.
+    expectUpstreamFetch(FetchError{0, FetchErrorCode::DOES_NOT_EXIST, "borked"});
   }
   auto consumer2{std::make_shared<StrictMock<moxygen::MockFetchConsumer>>()};
   EXPECT_CALL(*consumer_, reset(_));
@@ -898,7 +902,78 @@ CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgressError) {
       cache_.fetch(getFetch({0, 0}, {0, 10}), consumer2, upstream_)
   );
   EXPECT_TRUE(res1.hasValue());
-  EXPECT_TRUE(res2.hasValue());
+  EXPECT_TRUE(res2.hasError());
+  if (res2.hasError()) {
+    EXPECT_EQ(res2.error().errorCode, FetchErrorCode::DOES_NOT_EXIST);
+  }
+}
+
+// A known range that starts with a miss holds FETCH_OK until upstream accepts
+// the miss.  If upstream refuses, the fetch is refused too: a FETCH_OK would
+// leave the receiver waiting on a stream that never opens.
+CO_TEST_F(MoqxCacheTest, TestFetchKnownRangeMissRefusedUpstream) {
+  populateCacheRange({0, 5}, {0, 10});
+  expectUpstreamFetch(FetchError{0, FetchErrorCode::DOES_NOT_EXIST, "not exist"});
+  EXPECT_CALL(*consumer_, reset(_));
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 10}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasError());
+  if (res.hasError()) {
+    EXPECT_EQ(res.error().errorCode, FetchErrorCode::DOES_NOT_EXIST);
+  }
+}
+
+// Cancels the fetch while upstream holds its miss, then lets upstream answer.
+static folly::coro::Task<void>
+cancelThenAnswer(folly::CancellationSource& cancel, folly::coro::Baton& upstreamAnswers) {
+  co_await folly::coro::co_reschedule_on_current_executor;
+  cancel.requestCancellation();
+  co_await folly::coro::co_reschedule_on_current_executor;
+  upstreamAnswers.post();
+}
+
+// A fetch cancelled while FETCH_OK is held is answered only once the fill is
+// done with the consumer: its caller lets the consumer go on an error.  Here the
+// answer is upstream's refusal, which comes after the cancel.
+CO_TEST_F(MoqxCacheTest, TestFetchCancelledBeforeFetchOkWaitsForTheFill) {
+  populateCacheRange({0, 5}, {0, 10});
+  folly::coro::Baton upstreamAnswers;
+  EXPECT_CALL(*upstream_, fetch(_, _))
+      .WillOnce([&upstreamAnswers](Fetch, std::shared_ptr<FetchConsumer>) {
+        return folly::coro::co_invoke(
+            [&upstreamAnswers]() -> folly::coro::Task<Publisher::FetchResult> {
+              co_await upstreamAnswers;
+              co_return folly::makeUnexpected(
+                  FetchError{0, FetchErrorCode::DOES_NOT_EXIST, "not exist"}
+              );
+            }
+        );
+      });
+  EXPECT_CALL(*consumer_, reset(_)).Times(AtLeast(1));
+  folly::CancellationSource cancel;
+  auto [res, unit] = co_await folly::coro::collectAll(
+      folly::coro::co_withCancellation(
+          cancel.getToken(),
+          cache_.fetch(getFetch({0, 0}, {0, 10}), trackingConsumer_, upstream_)
+      ),
+      cancelThenAnswer(cancel, upstreamAnswers)
+  );
+  EXPECT_TRUE(res.hasError());
+  if (res.hasError()) {
+    EXPECT_EQ(res.error().errorCode, FetchErrorCode::DOES_NOT_EXIST);
+  }
+}
+
+// Once cached objects have gone out, FETCH_OK has too, so a later refusal
+// upstream resets the stream instead.
+CO_TEST_F(MoqxCacheTest, TestFetchKnownRangeMissRefusedAfterHit) {
+  populateCacheRange({0, 0}, {0, 3});
+  populateCacheRange({0, 8}, {0, 10});
+  expectFetchObjects({0, 0}, {0, 3}, false);
+  expectUpstreamFetch(FetchError{0, FetchErrorCode::DOES_NOT_EXIST, "not exist"});
+  EXPECT_CALL(*consumer_, reset(_));
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 10}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
 }
 
 CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgressErrorNeedsFetchOK) {

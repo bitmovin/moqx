@@ -435,6 +435,16 @@ private:
   // Caller (fetchImpl) is responsible for gap-skipping via FetchRangeIterator.
   CacheEntry* getCachedObjectMaybe(CacheTrack& track, moxygen::AbsoluteLocation obj, TimePoint now);
 
+  // Runs fetchImpl for a fetch whose FETCH_OK is held, then lets FETCH_OK go
+  // or refuses the fetch if nothing was sent.
+  folly::coro::Task<void> fetchHoldingOk(
+      std::shared_ptr<FetchHandle> fetchHandle,
+      moxygen::Fetch fetch,
+      std::shared_ptr<CacheTrack> track,
+      std::shared_ptr<moxygen::FetchConsumer> consumer,
+      std::shared_ptr<moxygen::Publisher> upstream
+  );
+
   folly::coro::Task<moxygen::Publisher::FetchResult> fetchImpl(
       std::shared_ptr<FetchHandle> fetchHandle,
       moxygen::Fetch fetch,
