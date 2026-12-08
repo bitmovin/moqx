@@ -10,6 +10,8 @@
 #include "MoqxCache.h"
 #include "relay/NullConsumers.h"
 #include <algorithm>
+#include <folly/coro/Invoke.h>
+#include <folly/coro/Promise.h>
 #include <folly/logging/xlog.h>
 #include <iterator>
 #include <moxygen/MoQTrackProperties.h>
@@ -422,9 +424,28 @@ public:
     upstreamFetchHandle_ = handle;
   }
 
+  // FETCH_OK waits on this until the fetch has something to send, so a miss
+  // that upstream refuses can still be answered with FETCH_ERROR.
+  folly::coro::Future<folly::Expected<folly::Unit, FetchError>> holdOk() {
+    auto [promise, future] =
+        folly::coro::makePromiseContract<folly::Expected<folly::Unit, FetchError>>();
+    okGate_ = std::move(promise);
+    return std::move(future);
+  }
+
+  // Returns true only for the call that let FETCH_OK go.
+  bool releaseOk() { return okGate_.valid() && okGate_.trySetValue(folly::unit); }
+
+  void refuse(FetchError error) {
+    if (okGate_.valid()) {
+      okGate_.trySetValue(folly::makeUnexpected(std::move(error)));
+    }
+  }
+
 private:
   folly::CancellationSource source_;
   std::shared_ptr<Publisher::FetchHandle> upstreamFetchHandle_;
+  folly::coro::Promise<folly::Expected<folly::Unit, FetchError>> okGate_;
 };
 
 folly::Expected<folly::Unit, MoQPublishError>
@@ -1447,8 +1468,9 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetch(
   AbsoluteLocation last = *lastMaybe;
   if (track->largestGroupAndObject &&
       (track->liveWritebackCount > 0 || last <= *track->largestGroupAndObject)) {
-    // we can immediately return fetch OK
-    XLOG(DBG1) << "Live track or known past data, return FetchOK";
+    // FETCH_OK goes out as soon as the first object is ready or upstream has
+    // accepted the first miss, without waiting for the rest of the range.
+    XLOG(DBG1) << "Live track or known past data, return FetchOK early";
     auto okEnd = track->fetchOkEnd(standalone->start, standalone->end);
     // fetchImpl's range end is exclusive too, so it can reuse End Location.
     standalone->end = okEnd.endLocation;
@@ -1459,20 +1481,54 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetch(
         okEnd.endLocation,
         track->extensions
     });
+    auto ok = fetchHandle->holdOk();
+    auto requestID = fetch.requestID;
     co_withExecutor(
         co_await folly::coro::co_current_executor,
         folly::coro::co_withCancellation(
             fetchHandle->getToken(),
-            fetchImpl(
-                fetchHandle,
-                std::move(fetch),
-                track,
-                std::move(consumer),
-                std::move(upstream)
+            folly::coro::co_invoke(
+                [this,
+                 requestID,
+                 fetchHandle,
+                 fetch = std::move(fetch),
+                 track,
+                 consumer = std::move(consumer),
+                 upstream = std::move(upstream)]() mutable -> folly::coro::Task<void> {
+                  auto res = co_await folly::coro::co_awaitTry(fetchImpl(
+                      fetchHandle,
+                      std::move(fetch),
+                      std::move(track),
+                      std::move(consumer),
+                      std::move(upstream)
+                  ));
+                  // Both are no-ops once FETCH_OK has gone; a later failure
+                  // resets the stream instead.
+                  if (res.hasException()) {
+                    fetchHandle->refuse(FetchError{
+                        requestID,
+                        FetchErrorCode::INTERNAL_ERROR,
+                        res.exception().what().toStdString()
+                    });
+                  } else if (res->hasError()) {
+                    fetchHandle->refuse(std::move(res->error()));
+                  } else {
+                    fetchHandle->releaseOk();
+                  }
+                }
             )
         )
-    )
-        .start();
+    ).start();
+    auto okResult = co_await folly::coro::co_awaitTry(std::move(ok));
+    if (okResult.hasException()) {
+      XLOG(DBG1) << "Fetch cancelled before FETCH_OK";
+      fetchHandle->fetchCancel();
+      co_yield folly::coro::co_error(std::move(okResult.exception()));
+    }
+    if (okResult->hasError()) {
+      XLOG(DBG1) << "Fetch refused before FETCH_OK err=" << okResult->error().reasonPhrase;
+      co_return folly::makeUnexpected(std::move(okResult->error()));
+    }
     co_return fetchHandle;
   } else {
     XLOG(DBG1) << "No objects, or end > lastest and not live, fetchImpl";
@@ -1580,6 +1636,14 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
     if (!cachedObject) {
       // Gap boundary: skip past it and keep going.
       fetchRangeIt.skipGaps();
+      continue;
+    }
+
+    if (fetchHandle && fetchHandle->releaseOk()) {
+      // Let FETCH_OK go out ahead of the first object, then look again, since
+      // the cache can change while this waits.
+      co_await folly::coro::co_reschedule_on_current_executor;
+      cachedNow = now();
       continue;
     }
 
@@ -1830,6 +1894,9 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchUpstream(
   }
 
   XLOG(DBG1) << "upstream success";
+  if (fetchHandle) {
+    fetchHandle->releaseOk();
+  }
   track->extensions = res.value()->fetchOk().extensions;
   recordUpstreamEndOfTrack(*track, res);
   if (lastObject) {

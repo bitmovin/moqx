@@ -878,8 +878,9 @@ CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgressMiddle) {
 
 CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgressError) {
   // Test case for fetch waiting for a fetch in progress.  The fetcher
-  // receives a reset and the waiter gets a miss and goes upstream.
-  // FETCH_OK is sent immediately.
+  // receives a reset after upstream accepted it, so its FETCH_OK stands.  The
+  // waiter gets a miss and goes upstream, which refuses it before it has sent
+  // anything, so it gets that error rather than a FETCH_OK with no data.
   populateCacheRange({0, 9}, {0, 10});
   {
     InSequence enforceOrder;
@@ -898,7 +899,37 @@ CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgressError) {
       cache_.fetch(getFetch({0, 0}, {0, 10}), consumer2, upstream_)
   );
   EXPECT_TRUE(res1.hasValue());
-  EXPECT_TRUE(res2.hasValue());
+  EXPECT_TRUE(res2.hasError());
+  if (res2.hasError()) {
+    EXPECT_EQ(res2.error().errorCode, FetchErrorCode::INTERNAL_ERROR);
+  }
+}
+
+// A known range that starts with a miss holds FETCH_OK until upstream accepts
+// the miss.  If upstream refuses, the fetch is refused too: a FETCH_OK would
+// leave the receiver waiting on a stream that never opens.
+CO_TEST_F(MoqxCacheTest, TestFetchKnownRangeMissRefusedUpstream) {
+  populateCacheRange({0, 5}, {0, 10});
+  expectUpstreamFetch(FetchError{0, FetchErrorCode::DOES_NOT_EXIST, "not exist"});
+  EXPECT_CALL(*consumer_, reset(_));
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 10}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasError());
+  if (res.hasError()) {
+    EXPECT_EQ(res.error().errorCode, FetchErrorCode::DOES_NOT_EXIST);
+  }
+}
+
+// Once cached objects have gone out, FETCH_OK has too, so a later refusal
+// upstream resets the stream instead.
+CO_TEST_F(MoqxCacheTest, TestFetchKnownRangeMissRefusedAfterHit) {
+  populateCacheRange({0, 0}, {0, 3});
+  populateCacheRange({0, 8}, {0, 10});
+  expectFetchObjects({0, 0}, {0, 3}, false);
+  expectUpstreamFetch(FetchError{0, FetchErrorCode::DOES_NOT_EXIST, "not exist"});
+  EXPECT_CALL(*consumer_, reset(_));
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 10}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
 }
 
 CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgressErrorNeedsFetchOK) {
