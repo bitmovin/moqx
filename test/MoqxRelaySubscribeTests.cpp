@@ -256,6 +256,111 @@ TEST_P(MoQRelayTest, FirstSubscriberViaUpstreamSubscribeReceivesData) {
 // and, without a readiness gate, reads the not-yet-seeded localFwd largest (empty).
 // ST/MT wait on the registry promise and were already correct, so this passes in
 // every mode and regresses only LF.
+// When a track's last subscriber leaves, the relay unsubscribes upstream, but groups the
+// publisher had already started keep arriving at the old forwarder, which reports itself
+// empty again as each one closes; the old upstream can also still end with PUBLISH_DONE.
+// If a subscriber has set up a new upstream for the same track in between, those late
+// events must leave it alone. Acting on the track's name, they tore the new one down, and
+// in LocalForwarder mode every later subscriber that needed a first setup was then refused
+// with "publisher forwarder already installed".
+TEST_P(MoQRelayTest, LateEventsFromAReplacedForwarderLeaveItsSuccessorAlone) {
+  auto publisherSession = createMockSession();
+  auto firstSession = createMockSession();
+  auto secondSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  std::vector<std::shared_ptr<TrackConsumer>> upstreamConsumers;
+  std::vector<std::shared_ptr<std::atomic<bool>>> unsubscribed;
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .Times(2)
+      .WillRepeatedly([&](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
+        SubscribeOk ok;
+        ok.requestID = RequestID(2 * upstreamConsumers.size() + 1);
+        ok.trackAlias = TrackAlias(upstreamConsumers.size() + 1);
+        ok.expires = std::chrono::milliseconds(0);
+        ok.groupOrder = GroupOrder::OldestFirst;
+        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+        auto flag = std::make_shared<std::atomic<bool>>(false);
+        ON_CALL(*handle, unsubscribe()).WillByDefault([flag] { flag->store(true); });
+        upstreamConsumers.push_back(std::move(consumer));
+        unsubscribed.push_back(flag);
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+        );
+      });
+
+  auto acceptingConsumer = [this] {
+    auto consumer = createMockConsumer();
+    ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+        .WillByDefault([this](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+          auto sg = createMockSubgroupConsumer();
+          ON_CALL(*sg, object(_, _, _, _))
+              .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+          return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
+        });
+    return consumer;
+  };
+
+  subscribeToTrack(firstSession, kTestTrackName, acceptingConsumer(), RequestID(0));
+  ASSERT_EQ(upstreamConsumers.size(), 1u);
+  auto oldUpstream = upstreamConsumers[0];
+
+  // The first subscriber leaves mid-group, so the forwarder reports empty when it closes.
+  auto open = oldUpstream->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(open.hasValue());
+  (void)open.value()->object(0, folly::IOBuf::copyBuffer("x"));
+  driveIfMultiThread();
+  removeSession(firstSession);
+  driveIfMultiThread();
+  (void)open.value()->endOfSubgroup();
+  driveIfMultiThread();
+  ASSERT_TRUE(unsubscribed[0]->load()) << "the relay should have unsubscribed upstream";
+
+  // A group the publisher started before the unsubscribe reached it.
+  auto late = oldUpstream->beginSubgroup(1, 0, 0);
+  ASSERT_TRUE(late.hasValue());
+  driveIfMultiThread();
+
+  subscribeToTrack(secondSession, kTestTrackName, acceptingConsumer(), RequestID(2));
+  ASSERT_EQ(upstreamConsumers.size(), 2u);
+
+  (void)late.value()->endOfSubgroup();
+  driveIfMultiThread();
+  (void)oldUpstream->publishDone(
+      PublishDone{RequestID(1), PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, "unsubscribed"}
+  );
+  driveIfMultiThread();
+
+  EXPECT_FALSE(unsubscribed[1]->load())
+      << "a late event from the old forwarder ended the new upstream";
+
+  // A subscriber on a thread with no copy of the track joins the new upstream; a third
+  // upstream SUBSCRIBE would break Times(2).
+  if (relayMode() == RelayMode::LocalForwarderMT) {
+    auto& probeAux = makeAuxExec("probe-iothread");
+    auto probeSession = createMockSessionOn(probeAux.exec);
+    auto probe = launchSubscribeOn(
+        probeAux.evb,
+        probeSession,
+        makeSubscribeRequest(RequestID(4)),
+        acceptingConsumer()
+    );
+    ASSERT_TRUE(driveUntil([&] { return probe.ready(); }));
+    auto probeHandle = probe.handle();
+    ASSERT_NE(probeHandle, nullptr);
+    getOrCreateMockState(probeSession)->subscribeHandles.push_back(probeHandle);
+    probeAux.evb->runInEventBaseThreadAndWait([&] { removeSession(probeSession); });
+  } else {
+    auto probeSession = createMockSession();
+    subscribeToTrack(probeSession, kTestTrackName, acceptingConsumer(), RequestID(4));
+    removeSession(probeSession);
+  }
+
+  removeSession(secondSession);
+  removeSession(publisherSession);
+  drainExecs(4);
+}
+
 TEST_P(MoQRelayTest, SubsequentSubscriberWaitsForUpstreamLargestSeeding) {
   auto publisherSession = createMockSession();
   auto subSession1 = createMockSession();
