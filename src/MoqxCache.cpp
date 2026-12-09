@@ -831,9 +831,6 @@ public:
     if (cacheTrack_.shouldSkipCaching()) {
       return consumer_->endOfTrackAndGroup(endOfTrackObjectID);
     }
-    XLOG(WARN) << "End of track for " << ftn_ << " at "
-               << describeLocation({group_, endOfTrackObjectID})
-               << " from a subscription; later groups are recorded as not existing";
     auto res = cacheTrack_.updateLargest({group_, endOfTrackObjectID}, true);
     if (!res) {
       consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
@@ -856,6 +853,9 @@ public:
       consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
       return cacheRes;
     }
+    XLOG(INFO) << "End of track for " << ftn_ << " at "
+               << describeLocation({group_, endOfTrackObjectID})
+               << " from a subscription; later groups are recorded as not existing";
     return consumer_->endOfTrackAndGroup(endOfTrackObjectID);
   }
 
@@ -952,17 +952,20 @@ public:
     return consumer_->awaitStreamCredit();
   }
 
+  void logEndOfTrack(const ObjectHeader& header) const {
+    if (isEndOfTrack(header.status)) {
+      XLOG(INFO) << "End of track for " << ftn_ << " at "
+                 << describeLocation({header.group, header.id})
+                 << " from a subscription; later groups are recorded as not existing";
+    }
+  }
+
   folly::Expected<folly::Unit, MoQPublishError>
   objectStream(const ObjectHeader& header, Payload payload, bool /*lastInGroup*/ = false) override {
     if (track_.shouldSkipCaching()) {
       return consumer_->objectStream(header, std::move(payload));
     }
     // TODO: Handle lastInGroup parameter when caching
-    if (isEndOfTrack(header.status)) {
-      XLOG(WARN) << "End of track for " << ftn_ << " at "
-                 << describeLocation({header.group, header.id})
-                 << " from a subscription; later groups are recorded as not existing";
-    }
     auto res = track_.updateLargest({header.group, header.id}, isEndOfTrack(header.status));
     if (!res) {
       return res;
@@ -983,6 +986,7 @@ public:
     if (cacheRes.hasError()) {
       return cacheRes;
     }
+    logEndOfTrack(header);
     return consumer_->objectStream(header, std::move(payload));
   }
 
@@ -990,11 +994,6 @@ public:
   datagram(const ObjectHeader& header, Payload payload, bool lastInGroup = false) override {
     if (track_.shouldSkipCaching()) {
       return consumer_->datagram(header, std::move(payload), lastInGroup);
-    }
-    if (isEndOfTrack(header.status)) {
-      XLOG(WARN) << "End of track for " << ftn_ << " at "
-                 << describeLocation({header.group, header.id})
-                 << " from a subscription; later groups are recorded as not existing";
     }
     auto res = track_.updateLargest({header.group, header.id}, isEndOfTrack(header.status));
     if (!res) {
@@ -1016,6 +1015,7 @@ public:
     if (cacheRes.hasError()) {
       return cacheRes;
     }
+    logEndOfTrack(header);
     return consumer_->datagram(header, std::move(payload), lastInGroup);
   }
 
@@ -1278,14 +1278,14 @@ public:
       onFetchStreamEnd();
       return consumer_->endOfTrackAndGroup(gID, sgID, objID);
     }
-    XLOG(WARN) << "End of track for " << ftn_ << " at " << describeLocation({gID, objID})
-               << " from a fetch; later groups are recorded as not existing";
     // cacheImpl -> cacheObject inserts gaps for remaining objects and groups
     constexpr auto kEndOfTrack = ObjectStatus::END_OF_TRACK;
     auto res = cacheImpl(gID, sgID, objID, kEndOfTrack, noExtensions(), nullptr, true, true);
     if (!res) {
       return res;
     }
+    XLOG(INFO) << "End of track for " << ftn_ << " at " << describeLocation({gID, objID})
+               << " from a fetch; later groups are recorded as not existing";
     return consumer_->endOfTrackAndGroup(gID, sgID, objID);
   }
 
