@@ -593,10 +593,14 @@ void MoqxRelay::onPublishNamespaceDone(const TrackNamespace& trackNamespace) {
   doPublishNamespaceDone(trackNamespace, MoQSession::getRequestSession());
 }
 
-void MoqxRelay::onPublishDone(const FullTrackName& ftn) {
+void MoqxRelay::onPublishDone(const FullTrackName& ftn, const ForwarderRef::Identity& source) {
   XLOG(DBG1) << __func__ << " ftn=" << ftn;
 
   auto upstreamView = registry_.getUpstreamView(ftn);
+  if (upstreamView && !upstreamView->forwarder.refersTo(source)) {
+    XLOG(INFO) << "Ignoring publishDone for " << ftn << " from a forwarder the relay replaced";
+    return;
+  }
   if (upstreamView && upstreamView->isPublish) {
     namespaceTree_.unpublishTrack(ftn.trackNamespace, ftn.trackName);
   }
@@ -647,7 +651,8 @@ LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
     InstallKind kind
 ) {
   auto& localReg = localRegistry();
-  auto relayAdapter = std::make_shared<WeakRelayForwarderCallback>(weak_from_this());
+  auto relayAdapter =
+      std::make_shared<WeakRelayForwarderCallback>(weak_from_this(), ForwarderRef::Identity(fwd));
   auto crossExec =
       std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter));
   bool removeOnEmpty = kind == InstallKind::FromSubscribe;
@@ -816,7 +821,7 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithSession(
       std::move(publisherWrapped),
       pub.requestID,
       std::move(handle),
-      [&] { return buildFilterChain(pub.fullTrackName, chainForwarder); }
+      [&] { return buildFilterChain(pub.fullTrackName, chainForwarder, publisherRef.identity()); }
   );
 
   if (publishEntry.evicted) {
@@ -868,7 +873,10 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithSession(
   case Mode::RelayExec:
     // Weak ref breaks the registry → forwarder → callback → relay cycle.
     XCHECK(chainForwarder) << "publishWithSession: null chainForwarder in non-LF mode";
-    chainForwarder->setCallback(std::make_shared<WeakRelayForwarderCallback>(weak_from_this()));
+    chainForwarder->setCallback(std::make_shared<WeakRelayForwarderCallback>(
+        weak_from_this(),
+        ForwarderRef::Identity(chainForwarder)
+    ));
     break;
   case Mode::LocalForwarder:
     // Local forwarder already had its CrossExecForwarderCallback installed by
@@ -1572,11 +1580,12 @@ public:
   RelayIngestFilter(
       std::weak_ptr<MoqxRelay> relay,
       FullTrackName ftn,
+      ForwarderRef::Identity source,
       std::shared_ptr<IngestCounters> ingest,
       std::shared_ptr<TrackConsumer> downstream
   )
       : TrackConsumerFilter(std::move(downstream)), relay_(std::move(relay)), ftn_(std::move(ftn)),
-        ingest_(std::move(ingest)) {}
+        source_(std::move(source)), ingest_(std::move(ingest)) {}
 
   folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError> beginSubgroup(
       uint64_t groupID,
@@ -1610,7 +1619,7 @@ public:
     // 1. Remove from nodePtr->publishes
     // 2. Clear subscription.handle
     if (auto relay = relay_.lock()) {
-      relay->onPublishDone(ftn_);
+      relay->onPublishDone(ftn_, source_);
     }
     // Change the downstream code to something like "upstream ended"?
     return TrackConsumerFilter::publishDone(std::move(pubDone));
@@ -1619,11 +1628,16 @@ public:
 private:
   std::weak_ptr<MoqxRelay> relay_;
   FullTrackName ftn_;
+  // The forwarder this chain feeds, so a late PUBLISH_DONE cannot end its successor.
+  ForwarderRef::Identity source_;
   std::shared_ptr<IngestCounters> ingest_;
 };
 
-SubscriptionRegistry::FilterChainResult
-MoqxRelay::buildFilterChain(const FullTrackName& ftn, std::shared_ptr<MoQForwarder> forwarder) {
+SubscriptionRegistry::FilterChainResult MoqxRelay::buildFilterChain(
+    const FullTrackName& ftn,
+    std::shared_ptr<MoQForwarder> forwarder,
+    ForwarderRef::Identity source
+) {
   if (mode() == Mode::LocalForwarder) {
     // Multi-iothread with local forwarders: publisher writes directly to forwarder on
     // publisherExec. relayChainFilter (added by publish()) fans off to
@@ -1631,8 +1645,13 @@ MoqxRelay::buildFilterChain(const FullTrackName& ftn, std::shared_ptr<MoQForward
     std::shared_ptr<TrackConsumer> chainEnd =
         cache_ ? cache_->makePassiveConsumer(ftn) : std::make_shared<moxygen::NullTrackConsumer>();
     auto ingest = std::make_shared<IngestCounters>();
-    auto ingestFilter =
-        std::make_shared<RelayIngestFilter>(shared_from_this(), ftn, ingest, std::move(chainEnd));
+    auto ingestFilter = std::make_shared<RelayIngestFilter>(
+        shared_from_this(),
+        ftn,
+        std::move(source),
+        ingest,
+        std::move(chainEnd)
+    );
     auto topNFilter =
         std::make_shared<TopNFilter>(ftn, std::static_pointer_cast<TrackConsumer>(ingestFilter));
     topNFilter->setActivityThreshold(activityThreshold_);
@@ -1663,6 +1682,7 @@ MoqxRelay::buildFilterChain(const FullTrackName& ftn, std::shared_ptr<MoQForward
   auto ingestFilter = std::make_shared<RelayIngestFilter>(
       shared_from_this(),
       ftn,
+      std::move(source),
       ingest,
       std::static_pointer_cast<TrackConsumer>(forwarder)
   );
@@ -2192,10 +2212,13 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
   }
   auto upstreamOk = std::move(upstreamResult->value());
 
-  // Wire the relay chain before pending.complete() so buffered objects see the filters.
+  // Wire the relay chain before pending.complete() so buffered objects see the filters. The
+  // entry may have been replaced during the sortie; this forwarder's chain must not feed its
+  // successor's, whose ingest filter would then take this upstream's PUBLISH_DONE as its own.
   if (relayChainFilter) {
     auto topNView = registry_.getTopNView(ftn);
-    if (topNView && topNView->chainHead) {
+    if (topNView && topNView->chainHead &&
+        topNView->forwarder.refersTo(attach.publisherRef.identity())) {
       relayChainFilter->setDownstream(topNView->chainHead);
     }
   }
@@ -2236,7 +2259,10 @@ MoqxRelay::joinOrPrepareUpstreamSubscription(SubscribeRequest subReq) {
       // installPublisherForwarder puts the real chain on the forwarder's own exec instead;
       // a relay-direct callback would run there and touch registry_ off relayExec_.
       std::shared_ptr<MoQForwarder::Callback>(nullptr),
-      [this, &ftn](std::shared_ptr<MoQForwarder> f) { return buildFilterChain(ftn, std::move(f)); },
+      [this, &ftn](std::shared_ptr<MoQForwarder> f) {
+        ForwarderRef::Identity source(f);
+        return buildFilterChain(ftn, std::move(f), std::move(source));
+      },
       [this, &ftn, &upstreamSession](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
         upstreamSession = namespaceTree_.findPublisherSession(ftn.trackNamespace);
@@ -2516,7 +2542,10 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
   auto firstOrSubsequent = registry_.getOrCreateFromSubscribe(
       ftn,
       shared_from_this(),
-      [this, &ftn](std::shared_ptr<MoQForwarder> f) { return buildFilterChain(ftn, std::move(f)); },
+      [this, &ftn](std::shared_ptr<MoQForwarder> f) {
+        ForwarderRef::Identity source(f);
+        return buildFilterChain(ftn, std::move(f), std::move(source));
+      },
       [this, &ftn, &upstreamSession](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
         upstreamSession = namespaceTree_.findPublisherSession(ftn.trackNamespace);
@@ -2872,12 +2901,28 @@ void MoqxRelay::maybeReplayFromCache(
 }
 
 void MoqxRelay::onEmpty(MoQForwarder* forwarder) {
-  onEmptyImpl(forwarder->fullTrackName());
+  onEmptyImpl(forwarder->fullTrackName(), ownedIdentity(forwarder));
 }
 
-void MoqxRelay::onEmptyImpl(const FullTrackName& ftn) {
+// The relay is a forwarder's callback only where the forwarder is owned on this executor,
+// so a live pointer names it: the entry's own forwarder, or none the entry holds.
+ForwarderRef::Identity MoqxRelay::ownedIdentity(MoQForwarder* forwarder) const {
+  auto owned = registry_.getForwarderRef(forwarder->fullTrackName()).getIfOwned();
+  if (owned.get() != forwarder) {
+    return {};
+  }
+  return ForwarderRef::Identity(owned);
+}
+
+void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const ForwarderRef::Identity& source) {
   auto upstreamView = registry_.getUpstreamView(ftn);
   if (!upstreamView) {
+    return;
+  }
+  if (!upstreamView->forwarder.refersTo(source)) {
+    // A replaced forwarder still holding groups that were in flight reports empty again as
+    // each one closes. The entry now belongs to its successor.
+    XLOG(INFO) << "Ignoring onEmpty for " << ftn << " from a forwarder the relay replaced";
     return;
   }
 
@@ -2909,12 +2954,20 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn) {
 }
 
 void MoqxRelay::forwardChanged(MoQForwarder* forwarder, bool forward) {
-  forwardChangedImpl(forwarder->fullTrackName(), forward);
+  forwardChangedImpl(forwarder->fullTrackName(), forward, ownedIdentity(forwarder));
 }
 
-void MoqxRelay::forwardChangedImpl(const FullTrackName& ftn, bool forward) {
+void MoqxRelay::forwardChangedImpl(
+    const FullTrackName& ftn,
+    bool forward,
+    const ForwarderRef::Identity& source
+) {
   auto upstreamView = registry_.getUpstreamView(ftn);
   if (!upstreamView) {
+    return;
+  }
+  if (!upstreamView->forwarder.refersTo(source)) {
+    XLOG(INFO) << "Ignoring forward change for " << ftn << " from a forwarder the relay replaced";
     return;
   }
   if (!upstreamView->isReady) {
@@ -2934,14 +2987,23 @@ void MoqxRelay::forwardChangedImpl(const FullTrackName& ftn, bool forward) {
 }
 
 void MoqxRelay::newGroupRequested(MoQForwarder* forwarder, uint64_t group) {
-  newGroupRequestedImpl(forwarder->fullTrackName(), group);
+  newGroupRequestedImpl(forwarder->fullTrackName(), group, ownedIdentity(forwarder));
 }
 
-void MoqxRelay::newGroupRequestedImpl(const FullTrackName& ftn, uint64_t group) {
+void MoqxRelay::newGroupRequestedImpl(
+    const FullTrackName& ftn,
+    uint64_t group,
+    const ForwarderRef::Identity& source
+) {
   auto upstreamView = registry_.getUpstreamView(ftn);
   // Check if handle is still valid (publisher may have terminated)
   if (!upstreamView || !upstreamView->handle) {
     XLOG(DBG4) << "Ignoring NEW_GROUP_REQUEST for " << ftn << " - publisher terminated";
+    return;
+  }
+  if (!upstreamView->forwarder.refersTo(source)) {
+    XLOG(INFO) << "Ignoring NEW_GROUP_REQUEST for " << ftn
+               << " from a forwarder the relay replaced";
     return;
   }
   XLOG(INFO) << "New group request detected for " << ftn;

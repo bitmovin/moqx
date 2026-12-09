@@ -321,7 +321,8 @@ private:
       std::shared_ptr<moxygen::MoQSession> session
   );
 
-  void onPublishDone(const moxygen::FullTrackName& ftn);
+  // `source` names the forwarder whose chain saw the PUBLISH_DONE.
+  void onPublishDone(const moxygen::FullTrackName& ftn, const ForwarderRef::Identity& source);
 
   void onPublishNamespaceDone(const moxygen::TrackNamespace& ns) override;
 
@@ -339,8 +340,12 @@ private:
   friend class WeakRelayForwarderCallback;
 
   // FTN-keyed impl variants — called by the MoQForwarder::Callback overrides
-  // above (single-thread) or by WeakRelayForwarderCallback on relay exec.
-  void onEmptyImpl(const moxygen::FullTrackName& ftn);
+  // above (single-thread) or by WeakRelayForwarderCallback on relay exec. `source`
+  // is the forwarder that raised the event: one the relay has since replaced keeps
+  // reporting for a while, and must not act on its successor's entry.
+  void onEmptyImpl(const moxygen::FullTrackName& ftn, const ForwarderRef::Identity& source);
+  // For the overrides above, which run where the entry's forwarder is owned.
+  ForwarderRef::Identity ownedIdentity(moxygen::MoQForwarder* forwarder) const;
 
   // Hands a subscriber the retained objects its filter asked for. moxygen's
   // forwarder is live-only and clamps a past AbsoluteStart forward to
@@ -354,8 +359,16 @@ private:
       std::optional<moxygen::AbsoluteLocation> largest,
       const std::shared_ptr<moxygen::TrackConsumer>& consumer
   );
-  void forwardChangedImpl(const moxygen::FullTrackName& ftn, bool forward);
-  void newGroupRequestedImpl(const moxygen::FullTrackName& ftn, uint64_t group);
+  void forwardChangedImpl(
+      const moxygen::FullTrackName& ftn,
+      bool forward,
+      const ForwarderRef::Identity& source
+  );
+  void newGroupRequestedImpl(
+      const moxygen::FullTrackName& ftn,
+      uint64_t group,
+      const ForwarderRef::Identity& source
+  );
 
   folly::coro::Task<void> publishNamespaceToSession(
       std::shared_ptr<moxygen::MoQSession> session,
@@ -460,7 +473,8 @@ private:
   // forwarder. Used by both publish() and subscribe() paths to ensure consistent filter chain.
   SubscriptionRegistry::FilterChainResult buildFilterChain(
       const moxygen::FullTrackName& ftn,
-      std::shared_ptr<moxygen::MoQForwarder> forwarder
+      std::shared_ptr<moxygen::MoQForwarder> forwarder,
+      ForwarderRef::Identity source
   );
 
   // Get or create PropertyRanking for the given property type on a namespace node.

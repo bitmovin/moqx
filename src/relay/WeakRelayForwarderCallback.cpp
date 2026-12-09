@@ -27,13 +27,13 @@ void WeakRelayForwarderCallback::newGroupRequested(
 
 void WeakRelayForwarderCallback::onEmpty(const moxygen::FullTrackName& ftn) {
   if (auto r = relay_.lock()) {
-    r->onEmptyImpl(ftn);
+    r->onEmptyImpl(ftn, source_);
   }
 }
 
 void WeakRelayForwarderCallback::forwardChanged(const moxygen::FullTrackName& ftn, bool forward) {
   if (auto r = relay_.lock()) {
-    r->forwardChangedImpl(ftn, forward);
+    r->forwardChangedImpl(ftn, forward, source_);
   }
 }
 
@@ -42,7 +42,7 @@ void WeakRelayForwarderCallback::newGroupRequested(
     uint64_t group
 ) {
   if (auto r = relay_.lock()) {
-    r->newGroupRequestedImpl(ftn, group);
+    r->newGroupRequestedImpl(ftn, group, source_);
   }
 }
 
