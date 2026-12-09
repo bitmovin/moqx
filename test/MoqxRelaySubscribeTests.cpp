@@ -354,12 +354,6 @@ TEST_P(MoQRelayTest, LateEventsFromAReplacedForwarderLeaveItsSuccessorAlone) {
   drainExecs(4);
 }
 
-// Regression: a second subscriber that arrives while a first subscriber's upstream
-// SUBSCRIBE is still in flight must observe the upstream-seeded largest. In
-// LocalForwarderMT the second takes the acquireLocalForwarder isNew=false fast path
-// and, without a readiness gate, reads the not-yet-seeded localFwd largest (empty).
-// ST/MT wait on the registry promise and were already correct, so this passes in
-// every mode and regresses only LF.
 // In LocalForwarder mode a subscriber thread's local forwarder pauses its channel from
 // the publisher's forwarder once nobody on that thread forwards. A subscriber that then
 // joins on that thread must still be told the publisher's newest object. A publisher that
@@ -463,6 +457,12 @@ TEST_P(MoQRelayTest, ASubscriberJoiningAPausedTrackGetsTheNewestLargest) {
   drainExecs(4);
 }
 
+// Regression: a second subscriber that arrives while a first subscriber's upstream
+// SUBSCRIBE is still in flight must observe the upstream-seeded largest. In
+// LocalForwarderMT the second takes the acquireLocalForwarder isNew=false fast path
+// and, without a readiness gate, reads the not-yet-seeded localFwd largest (empty).
+// ST/MT wait on the registry promise and were already correct, so this passes in
+// every mode and regresses only LF.
 TEST_P(MoQRelayTest, SubsequentSubscriberWaitsForUpstreamLargestSeeding) {
   auto publisherSession = createMockSession();
   auto subSession1 = createMockSession();
