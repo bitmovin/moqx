@@ -206,4 +206,27 @@ TEST(ForwarderRefTest, OwnedTrackHasNoExec) {
   EXPECT_EQ(ref.track().exec, nullptr);
 }
 
+// An event names the forwarder that raised it; the relay compares that with the forwarder
+// an entry holds, sometimes after the event's forwarder has died.
+TEST(ForwarderRefTest, RefersToTheForwarderItNamesAndNoOther) {
+  QueueExecutor owner;
+  auto fwd = makeForwarder();
+  auto other = makeForwarder();
+  auto owned = ForwarderRef::owned(fwd);
+  auto remote = ForwarderRef::remote(fwd, folly::getKeepAliveToken(&owner));
+
+  EXPECT_TRUE(owned.refersTo(ForwarderRef::Identity(fwd)));
+  EXPECT_TRUE(remote.refersTo(ForwarderRef::Identity(fwd)));
+  EXPECT_TRUE(remote.refersTo(owned.identity()));
+  EXPECT_FALSE(remote.refersTo(ForwarderRef::Identity(other)));
+  EXPECT_FALSE(remote.refersTo(ForwarderRef::Identity()));
+  EXPECT_FALSE(ForwarderRef().refersTo(ForwarderRef::Identity()));
+
+  auto identity = remote.identity();
+  owned = ForwarderRef();
+  fwd.reset();
+  EXPECT_TRUE(remote.refersTo(identity));
+  EXPECT_FALSE(remote.refersTo(ForwarderRef::Identity(other)));
+}
+
 } // namespace

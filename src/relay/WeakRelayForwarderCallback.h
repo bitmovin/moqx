@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "relay/ForwarderRef.h"
 #include "relay/TrackEventCallback.h"
 
 #include <memory>
@@ -21,11 +22,13 @@ class MoqxRelay;
 // Installed directly on the forwarder in SingleThread/RelayExec and used as the
 // downstream of CrossExecForwarderCallback in LocalForwarder mode. The
 // MoQForwarder::Callback overrides only extract the track name and delegate, so both paths
-// run identical logic.
+// run identical logic. `source` is the forwarder it is installed on: the relay acts on an
+// event only while that forwarder still holds the track's entry.
 class WeakRelayForwarderCallback final : public moxygen::MoQForwarder::Callback,
                                          public TrackEventCallback {
 public:
-  explicit WeakRelayForwarderCallback(std::weak_ptr<MoqxRelay> relay) : relay_(std::move(relay)) {}
+  WeakRelayForwarderCallback(std::weak_ptr<MoqxRelay> relay, ForwarderRef::Identity source)
+      : relay_(std::move(relay)), source_(std::move(source)) {}
 
   void onEmpty(moxygen::MoQForwarder* forwarder) override;
   void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override;
@@ -38,6 +41,7 @@ public:
 
 private:
   std::weak_ptr<MoqxRelay> relay_;
+  ForwarderRef::Identity source_;
 };
 
 } // namespace openmoq::moqx
