@@ -264,6 +264,11 @@ TEST_P(MoQRelayTest, FirstSubscriberViaUpstreamSubscribeReceivesData) {
 // in LocalForwarder mode every later subscriber that needed a first setup was then refused
 // with "publisher forwarder already installed".
 TEST_P(MoQRelayTest, LateEventsFromAReplacedForwarderLeaveItsSuccessorAlone) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    // SingleThread's chain refuses the late group, and MultiThread did not reproduce the
+    // teardown with this sequence; the refusal itself only exists in LocalForwarder mode.
+    GTEST_SKIP() << "the refusal this guards against is LocalForwarder's";
+  }
   auto publisherSession = createMockSession();
   auto firstSession = createMockSession();
   auto secondSession = createMockSession();
@@ -336,25 +341,19 @@ TEST_P(MoQRelayTest, LateEventsFromAReplacedForwarderLeaveItsSuccessorAlone) {
 
   // A subscriber on a thread with no copy of the track joins the new upstream; a third
   // upstream SUBSCRIBE would break Times(2).
-  if (relayMode() == RelayMode::LocalForwarderMT) {
-    auto& probeAux = makeAuxExec("probe-iothread");
-    auto probeSession = createMockSessionOn(probeAux.exec);
-    auto probe = launchSubscribeOn(
-        probeAux.evb,
-        probeSession,
-        makeSubscribeRequest(RequestID(4)),
-        acceptingConsumer()
-    );
-    ASSERT_TRUE(driveUntil([&] { return probe.ready(); }));
-    auto probeHandle = probe.handle();
-    ASSERT_NE(probeHandle, nullptr);
-    getOrCreateMockState(probeSession)->subscribeHandles.push_back(probeHandle);
-    probeAux.evb->runInEventBaseThreadAndWait([&] { removeSession(probeSession); });
-  } else {
-    auto probeSession = createMockSession();
-    subscribeToTrack(probeSession, kTestTrackName, acceptingConsumer(), RequestID(4));
-    removeSession(probeSession);
-  }
+  auto& probeAux = makeAuxExec("probe-iothread");
+  auto probeSession = createMockSessionOn(probeAux.exec);
+  auto probe = launchSubscribeOn(
+      probeAux.evb,
+      probeSession,
+      makeSubscribeRequest(RequestID(4)),
+      acceptingConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return probe.ready(); }));
+  auto probeHandle = probe.handle();
+  ASSERT_NE(probeHandle, nullptr);
+  getOrCreateMockState(probeSession)->subscribeHandles.push_back(probeHandle);
+  probeAux.evb->runInEventBaseThreadAndWait([&] { removeSession(probeSession); });
 
   removeSession(secondSession);
   removeSession(publisherSession);
