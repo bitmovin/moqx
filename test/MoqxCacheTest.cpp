@@ -5054,7 +5054,9 @@ CO_TEST_F(MoqxCacheTest, TestTrackEvictionWithOpenSubgroupDoesNotSpin) {
 
   EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {2, 0}));
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {3, 0}));
-  EXPECT_EQ(cache_.totalCachedBytes(), 100u);
+  // track2 is live and group 0 is its newest: a join point, kept.
+  EXPECT_TRUE(cache_.hasCachedObject(track2, {0, 0}));
+  EXPECT_EQ(cache_.totalCachedBytes(), 200u);
   co_return;
 }
 
