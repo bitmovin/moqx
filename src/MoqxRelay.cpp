@@ -651,8 +651,11 @@ LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
     InstallKind kind
 ) {
   auto& localReg = localRegistry();
-  auto relayAdapter =
-      std::make_shared<WeakRelayForwarderCallback>(weak_from_this(), ForwarderRef::Identity(fwd));
+  auto relayAdapter = std::make_shared<WeakRelayForwarderCallback>(
+      weak_from_this(),
+      ForwarderRef::Identity(fwd),
+      /*endsTrack=*/true
+  );
   auto crossExec =
       std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter));
   bool removeOnEmpty = kind == InstallKind::FromSubscribe;
@@ -875,12 +878,13 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithSession(
     XCHECK(chainForwarder) << "publishWithSession: null chainForwarder in non-LF mode";
     chainForwarder->setCallback(std::make_shared<WeakRelayForwarderCallback>(
         weak_from_this(),
-        ForwarderRef::Identity(chainForwarder)
+        ForwarderRef::Identity(chainForwarder),
+        /*endsTrack=*/false
     ));
     break;
   case Mode::LocalForwarder:
-    // Local forwarder already had its CrossExecForwarderCallback installed by
-    // publishFromPublisherExec (dispatches onEmpty to relayExec_); don't overwrite.
+    // Local forwarder already had its callback installed by publishFromPublisherExec
+    // (dispatches onEmpty and onPublishDone to relayExec_); don't overwrite.
     break;
   }
 
@@ -1582,10 +1586,11 @@ public:
       FullTrackName ftn,
       ForwarderRef::Identity source,
       std::shared_ptr<IngestCounters> ingest,
-      std::shared_ptr<TrackConsumer> downstream
+      std::shared_ptr<TrackConsumer> downstream,
+      bool endsTrack
   )
       : TrackConsumerFilter(std::move(downstream)), relay_(std::move(relay)), ftn_(std::move(ftn)),
-        source_(std::move(source)), ingest_(std::move(ingest)) {}
+        source_(std::move(source)), ingest_(std::move(ingest)), endsTrack_(endsTrack) {}
 
   folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError> beginSubgroup(
       uint64_t groupID,
@@ -1615,10 +1620,10 @@ public:
   }
 
   folly::Expected<folly::Unit, MoQPublishError> publishDone(PublishDone pubDone) override {
-    // Notify relay that publisher is done - this will:
-    // 1. Remove from nodePtr->publishes
-    // 2. Clear subscription.handle
-    if (auto relay = relay_.lock()) {
+    // Outside LocalForwarder mode the chain wraps the forwarder, so this is the source
+    // ending and the relay drops its state for the track. In LocalForwarder mode the
+    // publisher forwarder's callback does that instead.
+    if (auto relay = endsTrack_ ? relay_.lock() : nullptr) {
       relay->onPublishDone(ftn_, source_);
     }
     // Change the downstream code to something like "upstream ended"?
@@ -1631,6 +1636,9 @@ private:
   // The forwarder this chain feeds, so a late PUBLISH_DONE cannot end its successor.
   ForwarderRef::Identity source_;
   std::shared_ptr<IngestCounters> ingest_;
+  // False in LocalForwarder mode, where the chain is a passive subscriber that the forwarder
+  // can drop on its own; the publisher forwarder's callback reports the end there.
+  bool endsTrack_;
 };
 
 SubscriptionRegistry::FilterChainResult MoqxRelay::buildFilterChain(
@@ -1650,7 +1658,8 @@ SubscriptionRegistry::FilterChainResult MoqxRelay::buildFilterChain(
         ftn,
         std::move(source),
         ingest,
-        std::move(chainEnd)
+        std::move(chainEnd),
+        /*endsTrack=*/false
     );
     auto topNFilter =
         std::make_shared<TopNFilter>(ftn, std::static_pointer_cast<TrackConsumer>(ingestFilter));
@@ -1684,7 +1693,8 @@ SubscriptionRegistry::FilterChainResult MoqxRelay::buildFilterChain(
       ftn,
       std::move(source),
       ingest,
-      std::static_pointer_cast<TrackConsumer>(forwarder)
+      std::static_pointer_cast<TrackConsumer>(forwarder),
+      /*endsTrack=*/true
   );
   auto topNFilter =
       std::make_shared<TopNFilter>(ftn, std::static_pointer_cast<TrackConsumer>(ingestFilter));

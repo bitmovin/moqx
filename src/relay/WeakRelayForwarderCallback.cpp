@@ -46,7 +46,13 @@ void WeakRelayForwarderCallback::newGroupRequested(
   }
 }
 
-// TerminationFilter already drives MoqxRelay::onPublishDone; delegating here would double it.
-void WeakRelayForwarderCallback::onPublishDone(const moxygen::FullTrackName& /*ftn*/) {}
+void WeakRelayForwarderCallback::onPublishDone(const moxygen::FullTrackName& ftn) {
+  if (!endsTrack_) {
+    return; // the relay chain's RelayIngestFilter drives MoqxRelay::onPublishDone
+  }
+  if (auto r = relay_.lock()) {
+    r->onPublishDone(ftn, source_);
+  }
+}
 
 } // namespace openmoq::moqx
