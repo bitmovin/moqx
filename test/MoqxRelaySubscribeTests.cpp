@@ -256,6 +256,81 @@ TEST_P(MoQRelayTest, FirstSubscriberViaUpstreamSubscribeReceivesData) {
 // and, without a readiness gate, reads the not-yet-seeded localFwd largest (empty).
 // ST/MT wait on the registry promise and were already correct, so this passes in
 // every mode and regresses only LF.
+// A subscriber joining a track whose only subscriber is paused must be told the
+// publisher's newest object, not the last one the paused subscriber was sent. A
+// publisher that does not apply FORWARD=0 keeps sending, so the relay holds newer
+// objects; a joining FETCH from a stale Largest serves old media, or asks for a
+// group the publisher no longer has.
+TEST_P(MoQRelayTest, ASubscriberJoiningAPausedTrackGetsTheNewestLargest) {
+  auto publisherSession = createMockSession();
+  auto pausedSession = createMockSession();
+  auto joinerSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  std::shared_ptr<TrackConsumer> upstreamConsumer;
+  SubscribeOk upstreamOk;
+  upstreamOk.requestID = RequestID(1);
+  upstreamOk.trackAlias = TrackAlias(1);
+  upstreamOk.expires = std::chrono::milliseconds(0);
+  upstreamOk.groupOrder = GroupOrder::OldestFirst;
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .WillOnce([&upstreamConsumer,
+                 upstreamOk](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
+        upstreamConsumer = std::move(consumer);
+        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+        );
+      });
+
+  auto acceptingConsumer = [this] {
+    auto consumer = createMockConsumer();
+    ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+        .WillByDefault([this](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+          return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(
+              createMockSubgroupConsumer()
+          );
+        });
+    return consumer;
+  };
+
+  auto paused = subscribeToTrack(pausedSession, kTestTrackName, acceptingConsumer(), RequestID(0));
+  ASSERT_NE(paused, nullptr);
+  ASSERT_NE(upstreamConsumer, nullptr) << "relay should have issued an upstream subscribe";
+
+  auto publishGroup = [&](uint64_t group) {
+    auto sg = upstreamConsumer->beginSubgroup(group, 0, 0);
+    ASSERT_TRUE(sg.hasValue());
+    EXPECT_TRUE(sg.value()->object(0, folly::IOBuf::copyBuffer("x")).hasValue());
+    EXPECT_TRUE(sg.value()->endOfSubgroup().hasValue());
+    driveIfMultiThread();
+  };
+  publishGroup(0);
+  publishGroup(1);
+
+  RequestUpdate update;
+  update.requestID = RequestID(0);
+  update.forward = false;
+  auto updated = folly::coro::blockingWait(paused->requestUpdate(std::move(update)), exec_.get());
+  ASSERT_TRUE(updated.hasValue());
+  driveIfMultiThread();
+
+  for (uint64_t group = 2; group < 6; ++group) {
+    publishGroup(group);
+  }
+
+  auto joiner = subscribeToTrack(joinerSession, kTestTrackName, acceptingConsumer(), RequestID(2));
+  ASSERT_NE(joiner, nullptr);
+  ASSERT_TRUE(joiner->subscribeOk().largest.has_value());
+  EXPECT_EQ(*joiner->subscribeOk().largest, (AbsoluteLocation{5, 0}))
+      << "mode " << static_cast<int>(relayMode());
+
+  removeSession(joinerSession);
+  removeSession(pausedSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
 TEST_P(MoQRelayTest, SubsequentSubscriberWaitsForUpstreamLargestSeeding) {
   auto publisherSession = createMockSession();
   auto subSession1 = createMockSession();
