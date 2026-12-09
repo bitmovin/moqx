@@ -402,8 +402,9 @@ private:
 // relay dropped the track's entry while the publisher's forwarder stayed installed, and every
 // later subscriber that needed a first setup was refused with "publisher forwarder already
 // installed". On the deployed relay the cache refused the groups of a live catalog track;
-// here the cache refuses a group that follows an END_OF_TRACK.
-TEST_P(MoQRelayTest, ARelayChainFailureDoesNotEndTheTrack) {
+// here the cache refuses a group that follows an END_OF_TRACK. The cache now stops alone
+// when it refuses, so the chain is not dropped either.
+TEST_P(MoQRelayTest, ACacheRefusalLeavesTheRelayChainAndTheTrack) {
   if (relayMode() != RelayMode::LocalForwarderMT) {
     GTEST_SKIP() << "only LF feeds the relay chain from the publisher's forwarder";
   }
@@ -456,8 +457,8 @@ TEST_P(MoQRelayTest, ARelayChainFailureDoesNotEndTheTrack) {
   EXPECT_TRUE(ended.value()->endOfTrackAndGroup(0).hasValue());
   driveIfMultiThread();
 
-  // The cache refuses group 1 on the relay's thread; the next write on the publisher's
-  // thread reports it, and the forwarder drops the relay chain.
+  // The cache refuses group 1 on the relay's thread and stops; the rest of the relay chain
+  // carries on.
   auto refused = upstreamConsumer->beginSubgroup(1, 0, 0);
   ASSERT_TRUE(refused.hasValue());
   driveIfMultiThread();
@@ -465,12 +466,14 @@ TEST_P(MoQRelayTest, ARelayChainFailureDoesNotEndTheTrack) {
       << "the publisher's forwarder should still accept the publisher's objects";
   driveIfMultiThread();
 
-  // The entry outlives its relay chain, which no longer counts what the publisher sends.
+  // The entry stays, and its relay chain still counts what the publisher sends.
   auto countedBefore = objectsReceived();
   ASSERT_TRUE(countedBefore.has_value()) << "the relay dropped the track's entry";
   EXPECT_TRUE(refused.value()->object(1, folly::IOBuf::copyBuffer("y")).hasValue());
   driveIfMultiThread();
-  EXPECT_EQ(objectsReceived(), countedBefore) << "the relay chain was not dropped";
+  auto countedAfter = objectsReceived();
+  ASSERT_TRUE(countedAfter.has_value()) << "the relay dropped the track's entry";
+  EXPECT_GT(*countedAfter, *countedBefore) << "the cache's refusal stopped the relay chain";
 
   // A subscriber on a thread with no copy of the track needs the relay's entry; a second
   // upstream SUBSCRIBE would break Times(1).

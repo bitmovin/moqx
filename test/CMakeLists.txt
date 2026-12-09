@@ -338,6 +338,11 @@ moqx_add_gtest(moqx_forwarder_ref_test
   LIBS moqx_core moqx_test_main GTest::gmock
 )
 
+moqx_add_gtest(moqx_detach_on_error_consumer_test
+  SRCS DetachOnErrorConsumerTest.cpp
+  LIBS moqx_core GTest::gtest_main GTest::gmock moxygen::moqtest_utils
+)
+
 moqx_add_gtest(moqx_topn_filter_test
   SRCS TopNFilterTest.cpp
   LIBS moqx_core GTest::gtest_main GTest::gmock

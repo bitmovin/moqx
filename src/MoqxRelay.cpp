@@ -13,6 +13,7 @@
 #include "relay/CrossExecFilter.h"
 #include "relay/CrossExecForwarderCallback.h"
 #include "relay/CrossExecSubscriptionHandle.h"
+#include "relay/DetachOnErrorConsumer.h"
 #include "relay/FetchToTrackConsumer.h"
 #include "relay/InitialTrackState.h"
 #include "relay/LocalForwarderCallback.h"
@@ -1649,9 +1650,16 @@ SubscriptionRegistry::FilterChainResult MoqxRelay::buildFilterChain(
   if (mode() == Mode::LocalForwarder) {
     // Multi-iothread with local forwarders: publisher writes directly to forwarder on
     // publisherExec. relayChainFilter (added by publish()) fans off to
-    // topNFilter/termination/cache.
-    std::shared_ptr<TrackConsumer> chainEnd =
-        cache_ ? cache_->makePassiveConsumer(ftn) : std::make_shared<moxygen::NullTrackConsumer>();
+    // topNFilter/termination/cache. The cache is the chain's last stage here, so a
+    // group it refuses stops the cache alone, as it does where the cache is the
+    // forwarder's own passive subscriber; the ingest counters and top-N go on.
+    std::shared_ptr<TrackConsumer> chainEnd = std::make_shared<moxygen::NullTrackConsumer>();
+    if (cache_) {
+      chainEnd = std::make_shared<DetachOnErrorConsumer>(
+          cache_->makePassiveConsumer(ftn),
+          "The cache of " + ftn.describe()
+      );
+    }
     auto ingest = std::make_shared<IngestCounters>();
     auto ingestFilter = std::make_shared<RelayIngestFilter>(
         shared_from_this(),
