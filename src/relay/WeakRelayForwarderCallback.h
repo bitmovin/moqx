@@ -24,11 +24,20 @@ class MoqxRelay;
 // MoQForwarder::Callback overrides only extract the track name and delegate, so both paths
 // run identical logic. `source` is the forwarder it is installed on: the relay acts on an
 // event only while that forwarder still holds the track's entry.
+//
+// `endsTrack`: in LocalForwarder mode this callback, not the relay chain, tells the relay that
+// the track ended. The relay chain is only a passive subscriber of the publisher's forwarder,
+// which drops it with a PUBLISH_DONE when it fails; that leaves the track live. Elsewhere the
+// relay chain wraps the forwarder, so its PUBLISH_DONE is the source's and drives the end.
 class WeakRelayForwarderCallback final : public moxygen::MoQForwarder::Callback,
                                          public TrackEventCallback {
 public:
-  WeakRelayForwarderCallback(std::weak_ptr<MoqxRelay> relay, ForwarderRef::Identity source)
-      : relay_(std::move(relay)), source_(std::move(source)) {}
+  WeakRelayForwarderCallback(
+      std::weak_ptr<MoqxRelay> relay,
+      ForwarderRef::Identity source,
+      bool endsTrack = false
+  )
+      : relay_(std::move(relay)), source_(std::move(source)), endsTrack_(endsTrack) {}
 
   void onEmpty(moxygen::MoQForwarder* forwarder) override;
   void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override;
@@ -42,6 +51,7 @@ public:
 private:
   std::weak_ptr<MoqxRelay> relay_;
   ForwarderRef::Identity source_;
+  bool endsTrack_;
 };
 
 } // namespace openmoq::moqx
