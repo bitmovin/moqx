@@ -102,6 +102,25 @@ public:
   // construction.  Refuses in remote mode so a relay-exec caller cannot reach a
   // forwarder that lives elsewhere.
   std::shared_ptr<moxygen::MoQForwarder> getIfOwned() const { return strong_; }
+  // Names a forwarder for comparison only. It cannot reach the forwarder or hold its
+  // executor, so it is safe to keep anywhere, and it still names the same one after it dies.
+  class Identity {
+  public:
+    Identity() = default;
+    explicit Identity(std::weak_ptr<moxygen::MoQForwarder> forwarder)
+        : forwarder_(std::move(forwarder)) {}
+
+  private:
+    friend class ForwarderRef;
+    std::weak_ptr<moxygen::MoQForwarder> forwarder_;
+  };
+  Identity identity() const { return Identity(weakOf()); }
+  // Compares ownership without dereferencing, so it is safe on any executor.
+  bool refersTo(const Identity& other) const {
+    auto mine = weakOf();
+    return mode_ != Mode::Empty && !mine.owner_before(other.forwarder_) &&
+           !other.forwarder_.owner_before(mine);
+  }
 
   // Fire-and-forget on the owner. Remote: enqueued, and fn runs only if the
   // forwarder is still alive when the message arrives — liveness is judged on
@@ -136,6 +155,10 @@ public:
 
 private:
   enum class Mode { Empty, Owned, Remote };
+
+  std::weak_ptr<moxygen::MoQForwarder> weakOf() const {
+    return mode_ == Mode::Owned ? std::weak_ptr<moxygen::MoQForwarder>(strong_) : weak_;
+  }
 
   template <class Fn, class R>
   static folly::coro::Task<std::optional<R>>
