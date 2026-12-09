@@ -391,6 +391,11 @@ private:
   // This thread's registry, created on first use.
   LocalForwarderRegistry& localRegistry();
 
+  folly::coro::Task<std::optional<ForwarderRef>>
+  upstreamForwarderOnRelayExec(moxygen::FullTrackName ftn);
+  folly::coro::Task<std::optional<InitialTrackState>> publisherTrackState(moxygen::FullTrackName ftn
+  );
+
   ForwarderRef makeForwarderRef(
       const std::shared_ptr<moxygen::MoQForwarder>& forwarder,
       folly::Executor* publisherExec

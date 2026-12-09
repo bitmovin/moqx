@@ -2316,6 +2316,32 @@ MoqxRelay::joinOrPrepareUpstreamSubscription(SubscribeRequest subReq) {
   }
 }
 
+// Runs on relayExec_: the ref to the track's publisher forwarder, if its upstream is up.
+folly::coro::Task<std::optional<ForwarderRef>>
+MoqxRelay::upstreamForwarderOnRelayExec(FullTrackName ftn) {
+  auto view = registry_.getUpstreamView(ftn);
+  if (!view || !view->isReady || !view->forwarder) {
+    co_return std::nullopt;
+  }
+  co_return view->forwarder;
+}
+
+// The publisher forwarder's largest and extensions, read on its own executor.
+folly::coro::Task<std::optional<InitialTrackState>> MoqxRelay::publisherTrackState(FullTrackName ftn
+) {
+  auto ref = co_await folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(relayExec_),
+      upstreamForwarderOnRelayExec(ftn)
+  );
+  if (!ref) {
+    co_return std::nullopt;
+  }
+  auto state = co_await ref->co_with([](MoQForwarder& publisherFwd) {
+    return InitialTrackState::capture(publisherFwd);
+  });
+  co_return state;
+}
+
 // Multi-iothread subscribe: subscriber-thread orchestrator.
 // Dispatches attachNewLocalForwarderOnRelayExec to relayExec_, then on the subscriber thread
 // creates a local forwarder, wires a channel subscriber, and returns.
@@ -2338,22 +2364,50 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
       stats::TrackDirection::Egress
   );
 
-  // Another setup is running on this thread, so wait for it to complete.  It's possible that
-  // the first setup failed and another pending setup has been started, so loop until the entry
-  // is ready, or fails.  This loop should terminate assuming the subscription gets established.
-  while (auto* pending = std::get_if<LocalForwarderRegistry::Pending>(&joined)) {
-    co_await folly::coro::co_awaitTry(std::move(pending->ready));
-    auto state = localReg->lookup(ftn);
-    if (auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&state)) {
-      joined = std::move(*ready);
-    } else if (auto* reclaimed = std::get_if<LocalForwarderRegistry::Pending>(&state)) {
-      joined = std::move(*reclaimed);
-    } else {
-      co_return folly::makeUnexpected(SubscribeError{
-          subReq.requestID,
-          SubscribeErrorCode::INTERNAL_ERROR,
-          "local forwarder setup failed"
-      });
+  bool caughtUp = false;
+  for (;;) {
+    // Another setup is running on this thread, so wait for it to complete.  It's possible that
+    // the first setup failed and another pending setup has been started, so loop until the entry
+    // is ready, or fails.  This loop should terminate assuming the subscription gets established.
+    while (auto* pending = std::get_if<LocalForwarderRegistry::Pending>(&joined)) {
+      co_await folly::coro::co_awaitTry(std::move(pending->ready));
+      auto state = localReg->lookup(ftn);
+      if (auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&state)) {
+        joined = std::move(*ready);
+      } else if (auto* reclaimed = std::get_if<LocalForwarderRegistry::Pending>(&state)) {
+        joined = std::move(*reclaimed);
+      } else {
+        co_return folly::makeUnexpected(SubscribeError{
+            subReq.requestID,
+            SubscribeErrorCode::INTERNAL_ERROR,
+            "local forwarder setup failed"
+        });
+      }
+    }
+
+    // A subscriber thread's local forwarder whose subscribers are all paused has paused
+    // its channel, so its largest stopped there while the publisher's forwarder kept
+    // receiving. Catch it up once before the new subscriber is told where the track is.
+    auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&joined);
+    if (!ready || caughtUp || !ready->fedByChannel ||
+        ready->forwarder->numForwardingSubscribers() > 0) {
+      break;
+    }
+    caughtUp = true;
+    auto paused = ready->forwarder;
+    // Best effort: a failed hop, or an upstream that is not ready, leaves it as it was.
+    auto current = co_await folly::coro::co_awaitTry(publisherTrackState(ftn));
+    if (!current.hasValue() || !current.value()) {
+      XLOG(DBG1) << "No ready upstream to catch the paused local forwarder for " << ftn
+                 << " up from";
+    }
+    // The hops let this thread run other work: the forwarder may have resumed or gone. A
+    // resumed one is fed again, and the captured extensions may already be older than its own.
+    joined = localReg->join(ftn, [&] { return std::make_shared<MoQForwarder>(ftn); });
+    auto* again = std::get_if<LocalForwarderRegistry::Ready>(&joined);
+    if (current.hasValue() && current.value() && again && again->forwarder == paused &&
+        paused->numForwardingSubscribers() == 0) {
+      current.value()->applyTo(*paused);
     }
   }
 

@@ -46,6 +46,9 @@ public:
   };
   struct Ready {
     std::shared_ptr<moxygen::MoQForwarder> forwarder;
+    // A subscriber thread's copy, fed through a channel from the publisher's forwarder,
+    // rather than the publisher's forwarder itself (installed by replace()).
+    bool fedByChannel{false};
   };
   using State = std::variant<Absent, Pending, Ready>;
 
@@ -189,11 +192,11 @@ public:
       if (it->second.ready) {
         return Pending{it->second.ready->getSemiFuture()};
       }
-      return Ready{it->second.forwarder};
+      return Ready{it->second.forwarder, it->second.fedByChannel};
     }
     auto forwarder = factory();
     XCHECK(forwarder) << "join() factory returned null for " << ftn;
-    return makePending(ftn, std::move(forwarder), Park::No).claim;
+    return makePending(ftn, std::move(forwarder), Park::No, nullptr, /*fedByChannel=*/true).claim;
   }
 
   // The publisher's forwarder is authoritative for a track on its thread; the
@@ -293,13 +296,14 @@ private:
     std::shared_ptr<moxygen::MoQForwarder> forwarder;
     // Non-null iff the entry is pending; it is the state discriminator.
     Promise ready;
+    bool fedByChannel{false};
   };
 
   static State stateOf(const Entry& entry) {
     if (entry.ready) {
       return Pending{entry.ready->getSemiFuture()};
     }
-    return Ready{entry.forwarder};
+    return Ready{entry.forwarder, entry.fedByChannel};
   }
 
   ParkResult replaceImpl(
@@ -321,9 +325,11 @@ private:
       const moxygen::FullTrackName& ftn,
       std::shared_ptr<moxygen::MoQForwarder> forwarder,
       Park park,
-      Promise inherited = nullptr
+      Promise inherited = nullptr,
+      bool fedByChannel = false
   ) {
     auto& entry = forwarders_[ftn];
+    entry.fedByChannel = fedByChannel;
     // Outlive the entry update: dropping the last ref here would run ~MoQForwarder,
     // which reenters the registry through its callback, against a half-written entry.
     auto displaced = std::exchange(entry.forwarder, forwarder);
