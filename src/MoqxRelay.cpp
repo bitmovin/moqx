@@ -2395,12 +2395,19 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     }
     caughtUp = true;
     auto paused = ready->forwarder;
-    auto current = co_await publisherTrackState(ftn);
-    // The hops let this thread run other work: the forwarder may have resumed or gone.
+    // Best effort: a failed hop, or an upstream that is not ready, leaves it as it was.
+    auto current = co_await folly::coro::co_awaitTry(publisherTrackState(ftn));
+    if (!current.hasValue() || !current.value()) {
+      XLOG(DBG1) << "No ready upstream to catch the paused local forwarder for " << ftn
+                 << " up from";
+    }
+    // The hops let this thread run other work: the forwarder may have resumed or gone. A
+    // resumed one is fed again, and the captured extensions may already be older than its own.
     joined = localReg->join(ftn, [&] { return std::make_shared<MoQForwarder>(ftn); });
     auto* again = std::get_if<LocalForwarderRegistry::Ready>(&joined);
-    if (current && again && again->forwarder == paused) {
-      current->applyTo(*paused);
+    if (current.hasValue() && current.value() && again && again->forwarder == paused &&
+        paused->numForwardingSubscribers() == 0) {
+      current.value()->applyTo(*paused);
     }
   }
 
