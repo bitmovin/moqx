@@ -250,12 +250,6 @@ TEST_P(MoQRelayTest, FirstSubscriberViaUpstreamSubscribeReceivesData) {
   driveIfMultiThread();
 }
 
-// Regression: a second subscriber that arrives while a first subscriber's upstream
-// SUBSCRIBE is still in flight must observe the upstream-seeded largest. In
-// LocalForwarderMT the second takes the acquireLocalForwarder isNew=false fast path
-// and, without a readiness gate, reads the not-yet-seeded localFwd largest (empty).
-// ST/MT wait on the registry promise and were already correct, so this passes in
-// every mode and regresses only LF.
 // When a track's last subscriber leaves, the relay unsubscribes upstream, but groups the
 // publisher had already started keep arriving at the old forwarder, which reports itself
 // empty again as each one closes; the old upstream can also still end with PUBLISH_DONE.
@@ -360,6 +354,12 @@ TEST_P(MoQRelayTest, LateEventsFromAReplacedForwarderLeaveItsSuccessorAlone) {
   drainExecs(4);
 }
 
+// Regression: a second subscriber that arrives while a first subscriber's upstream
+// SUBSCRIBE is still in flight must observe the upstream-seeded largest. In
+// LocalForwarderMT the second takes the acquireLocalForwarder isNew=false fast path
+// and, without a readiness gate, reads the not-yet-seeded localFwd largest (empty).
+// ST/MT wait on the registry promise and were already correct, so this passes in
+// every mode and regresses only LF.
 TEST_P(MoQRelayTest, SubsequentSubscriberWaitsForUpstreamLargestSeeding) {
   auto publisherSession = createMockSession();
   auto subSession1 = createMockSession();

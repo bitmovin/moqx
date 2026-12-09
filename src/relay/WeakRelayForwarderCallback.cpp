@@ -42,7 +42,7 @@ void WeakRelayForwarderCallback::newGroupRequested(
     uint64_t group
 ) {
   if (auto r = relay_.lock()) {
-    r->newGroupRequestedImpl(ftn, group);
+    r->newGroupRequestedImpl(ftn, group, source_);
   }
 }
 

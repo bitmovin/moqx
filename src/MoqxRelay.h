@@ -364,7 +364,11 @@ private:
       bool forward,
       const ForwarderRef::Identity& source
   );
-  void newGroupRequestedImpl(const moxygen::FullTrackName& ftn, uint64_t group);
+  void newGroupRequestedImpl(
+      const moxygen::FullTrackName& ftn,
+      uint64_t group,
+      const ForwarderRef::Identity& source
+  );
 
   folly::coro::Task<void> publishNamespaceToSession(
       std::shared_ptr<moxygen::MoQSession> session,

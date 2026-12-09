@@ -2212,10 +2212,13 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
   }
   auto upstreamOk = std::move(upstreamResult->value());
 
-  // Wire the relay chain before pending.complete() so buffered objects see the filters.
+  // Wire the relay chain before pending.complete() so buffered objects see the filters. The
+  // entry may have been replaced during the sortie; this forwarder's chain must not feed its
+  // successor's, whose ingest filter would then take this upstream's PUBLISH_DONE as its own.
   if (relayChainFilter) {
     auto topNView = registry_.getTopNView(ftn);
-    if (topNView && topNView->chainHead) {
+    if (topNView && topNView->chainHead &&
+        topNView->forwarder.refersTo(attach.publisherRef.identity())) {
       relayChainFilter->setDownstream(topNView->chainHead);
     }
   }
@@ -2937,14 +2940,23 @@ void MoqxRelay::forwardChangedImpl(
 }
 
 void MoqxRelay::newGroupRequested(MoQForwarder* forwarder, uint64_t group) {
-  newGroupRequestedImpl(forwarder->fullTrackName(), group);
+  newGroupRequestedImpl(forwarder->fullTrackName(), group, ownedIdentity(forwarder));
 }
 
-void MoqxRelay::newGroupRequestedImpl(const FullTrackName& ftn, uint64_t group) {
+void MoqxRelay::newGroupRequestedImpl(
+    const FullTrackName& ftn,
+    uint64_t group,
+    const ForwarderRef::Identity& source
+) {
   auto upstreamView = registry_.getUpstreamView(ftn);
   // Check if handle is still valid (publisher may have terminated)
   if (!upstreamView || !upstreamView->handle) {
     XLOG(DBG4) << "Ignoring NEW_GROUP_REQUEST for " << ftn << " - publisher terminated";
+    return;
+  }
+  if (!upstreamView->forwarder.refersTo(source)) {
+    XLOG(INFO) << "Ignoring NEW_GROUP_REQUEST for " << ftn
+               << " from a forwarder the relay replaced";
     return;
   }
   XLOG(INFO) << "New group request detected for " << ftn;
