@@ -10,6 +10,7 @@
 #include "MoqxCache.h"
 #include "relay/NullConsumers.h"
 #include <algorithm>
+#include <folly/Conv.h>
 #include <folly/io/IOBufQueue.h>
 #include <folly/logging/xlog.h>
 #include <iterator>
@@ -21,6 +22,10 @@
 
 namespace {
 using namespace moxygen;
+
+std::string describeLocation(const AbsoluteLocation& loc) {
+  return folly::to<std::string>("{", loc.group, ",", loc.object, "}");
+}
 
 // Cap on prior-gap validation scans to avoid O(n) work for huge gaps.
 constexpr uint64_t kMaxGapValidation = 100;
@@ -826,6 +831,9 @@ public:
     if (cacheTrack_.shouldSkipCaching()) {
       return consumer_->endOfTrackAndGroup(endOfTrackObjectID);
     }
+    XLOG(WARN) << "End of track for " << ftn_ << " at "
+               << describeLocation({group_, endOfTrackObjectID})
+               << " from a subscription; later groups are recorded as not existing";
     auto res = cacheTrack_.updateLargest({group_, endOfTrackObjectID}, true);
     if (!res) {
       consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
@@ -918,7 +926,7 @@ public:
     if (isGroupNonExistent(track_.gaps, groupID)) {
       XLOG(ERR) << "Attempting to begin subgroup in group already marked as "
                    "not existing; group="
-                << groupID;
+                << groupID << " track=" << ftn_;
       return folly::makeUnexpected(
           MoQPublishError(MoQPublishError::MALFORMED_TRACK, "Invalid status change")
       );
@@ -950,6 +958,11 @@ public:
       return consumer_->objectStream(header, std::move(payload));
     }
     // TODO: Handle lastInGroup parameter when caching
+    if (isEndOfTrack(header.status)) {
+      XLOG(WARN) << "End of track for " << ftn_ << " at "
+                 << describeLocation({header.group, header.id})
+                 << " from a subscription; later groups are recorded as not existing";
+    }
     auto res = track_.updateLargest({header.group, header.id}, isEndOfTrack(header.status));
     if (!res) {
       return res;
@@ -977,6 +990,11 @@ public:
   datagram(const ObjectHeader& header, Payload payload, bool lastInGroup = false) override {
     if (track_.shouldSkipCaching()) {
       return consumer_->datagram(header, std::move(payload), lastInGroup);
+    }
+    if (isEndOfTrack(header.status)) {
+      XLOG(WARN) << "End of track for " << ftn_ << " at "
+                 << describeLocation({header.group, header.id})
+                 << " from a subscription; later groups are recorded as not existing";
     }
     auto res = track_.updateLargest({header.group, header.id}, isEndOfTrack(header.status));
     if (!res) {
@@ -1260,6 +1278,8 @@ public:
       onFetchStreamEnd();
       return consumer_->endOfTrackAndGroup(gID, sgID, objID);
     }
+    XLOG(WARN) << "End of track for " << ftn_ << " at " << describeLocation({gID, objID})
+               << " from a fetch; later groups are recorded as not existing";
     // cacheImpl -> cacheObject inserts gaps for remaining objects and groups
     constexpr auto kEndOfTrack = ObjectStatus::END_OF_TRACK;
     auto res = cacheImpl(gID, sgID, objID, kEndOfTrack, noExtensions(), nullptr, true, true);
@@ -1444,7 +1464,7 @@ private:
     if (!upstreamEnd_) {
       if (largestReceived_ && start < *largestReceived_) {
         auto finalEnd = std::min(end, *largestReceived_->prev());
-        fetchRangeIt_.track->insertGap(start, finalEnd);
+        recordGap(start, finalEnd);
         if (finalEnd == end) {
           return;
         }
@@ -1456,7 +1476,20 @@ private:
     if (start >= *upstreamEnd_) {
       return;
     }
-    fetchRangeIt_.track->insertGap(start, std::min(end, *upstreamEnd_->prev()));
+    recordGap(start, std::min(end, *upstreamEnd_->prev()));
+  }
+
+  // A live track's newest object is its Largest, so a fetch cannot know of a
+  // missing group past it: say where such a record came from.
+  void recordGap(AbsoluteLocation start, AbsoluteLocation end) {
+    const auto& track = *fetchRangeIt_.track;
+    if (track.liveWritebackCount > 0 && track.largestGroupAndObject &&
+        end > *track.largestGroupAndObject) {
+      XLOG(WARN) << "A fetch records " << describeLocation(start) << " to " << describeLocation(end)
+                 << " of " << ftn_ << " as not existing, past the live track's newest object "
+                 << describeLocation(*track.largestGroupAndObject);
+    }
+    fetchRangeIt_.track->insertGap(start, end);
   }
 
   folly::Expected<folly::Unit, MoQPublishError> cacheImpl(
