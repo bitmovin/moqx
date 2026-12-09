@@ -2359,11 +2359,11 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
       }
     }
 
-    // A local forwarder whose subscribers are all paused has paused its channel, so its
-    // largest stopped there while the publisher's forwarder kept receiving. Catch it up
-    // once before the new subscriber is told where the track is.
+    // A subscriber thread's local forwarder whose subscribers are all paused has paused
+    // its channel, so its largest stopped there while the publisher's forwarder kept
+    // receiving. Catch it up once before the new subscriber is told where the track is.
     auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&joined);
-    if (!ready || caughtUp || ready->forwarder->empty() ||
+    if (!ready || caughtUp || !ready->fedByChannel ||
         ready->forwarder->numForwardingSubscribers() > 0) {
       break;
     }

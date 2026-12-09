@@ -225,6 +225,21 @@ TEST(LocalForwarderRegistryTest, JoinOnReadyEntryAttachesWithoutCallingFactory) 
   EXPECT_EQ(std::get<Ready>(joined).forwarder, fwd);
 }
 
+// Only a subscribe-path forwarder can fall behind the publisher's, so readers have to
+// tell it apart from the publisher's own forwarder sitting in the same slot.
+TEST(LocalForwarderRegistryTest, ReadyNamesASubscribePathForwarderAsFedByChannel) {
+  Registry reg;
+  claimWith(reg, makeForwarder()).markReady(InitialTrackState{});
+  auto joined = joinWith(reg, makeForwarder());
+  ASSERT_TRUE(std::holds_alternative<Ready>(joined));
+  EXPECT_TRUE(std::get<Ready>(joined).fedByChannel);
+
+  reg.replace(kFtn, makeForwarder()).markReady(InitialTrackState{});
+  auto state = reg.lookup(kFtn);
+  ASSERT_TRUE(std::holds_alternative<Ready>(state));
+  EXPECT_FALSE(std::get<Ready>(state).fedByChannel);
+}
+
 // === Identity ===
 
 // The production displacement: a publisher's forwarder replaces a ready subscribe-path
