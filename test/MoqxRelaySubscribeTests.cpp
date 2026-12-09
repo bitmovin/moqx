@@ -354,6 +354,47 @@ TEST_P(MoQRelayTest, LateEventsFromAReplacedForwarderLeaveItsSuccessorAlone) {
   drainExecs(4);
 }
 
+namespace {
+
+// What /state reports for one track: whether the relay holds its entry, and how many objects
+// its relay chain has counted.
+class TrackIngestProbe : public RelayStateVisitor {
+public:
+  explicit TrackIngestProbe(FullTrackName ftn) : ftn_(std::move(ftn)) {}
+
+  std::optional<uint64_t> objectsReceived;
+
+  void onSubscription(const SubscriptionInfo& info) override {
+    if (info.ftn == ftn_) {
+      objectsReceived = info.totalObjectsReceived;
+    }
+  }
+  void onPeersBegin() override {}
+  void onPeer(std::string_view, std::string_view, std::string_view) override {}
+  void onPeersEnd() override {}
+  void onSubscriptionsBegin() override {}
+  void onSubscriptionsEnd() override {}
+  void onNamespaceTreeBegin() override {}
+  void beginNamespaceNode(
+      std::string_view,
+      const TrackNamespace&,
+      size_t,
+      std::string_view,
+      std::string_view
+  ) override {}
+  void endNamespaceNode() override {}
+  void onNamespaceTreeEnd() override {}
+  void onCacheBegin(size_t, MoqxCache::TimePoint) override {}
+  bool onCacheTrack(const MoqxCache::TrackStatsView&) override { return false; }
+  void onCacheEnd() override {}
+  bool alive() const override { return true; }
+
+private:
+  FullTrackName ftn_;
+};
+
+} // namespace
+
 // In LocalForwarder mode the relay's own chain (ingest counters, top-N, cache) hangs off the
 // publisher's forwarder as a passive subscriber. When that chain fails a subgroup, the
 // forwarder drops it with a PUBLISH_DONE, as it would any subscriber that errors. The track
@@ -374,7 +415,6 @@ TEST_P(MoQRelayTest, ARelayChainFailureDoesNotEndTheTrack) {
   doPublishNamespace(publisherSession, kTestNamespace);
 
   std::shared_ptr<TrackConsumer> upstreamConsumer;
-  auto unsubscribed = std::make_shared<std::atomic<bool>>(false);
   EXPECT_CALL(*publisherSession, subscribe(_, _))
       .Times(1)
       .WillOnce([&](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
@@ -383,13 +423,11 @@ TEST_P(MoQRelayTest, ARelayChainFailureDoesNotEndTheTrack) {
         ok.trackAlias = TrackAlias(1);
         ok.expires = std::chrono::milliseconds(0);
         ok.groupOrder = GroupOrder::OldestFirst;
-        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
-        ON_CALL(*handle, unsubscribe()).WillByDefault([unsubscribed] {
-          unsubscribed->store(true);
-        });
         upstreamConsumer = std::move(consumer);
         return folly::coro::makeTask<Publisher::SubscribeResult>(
-            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(
+                std::make_shared<NiceMock<MockSubscriptionHandle>>(ok)
+            )
         );
       });
 
@@ -404,13 +442,18 @@ TEST_P(MoQRelayTest, ARelayChainFailureDoesNotEndTheTrack) {
         });
     return consumer;
   };
+  auto objectsReceived = [this] {
+    TrackIngestProbe probe(kTestTrackName);
+    verifyOnRelayExec([&] { relay_->dumpState(probe); });
+    return probe.objectsReceived;
+  };
 
   subscribeToTrack(subSession, kTestTrackName, acceptingConsumer(), RequestID(0));
   ASSERT_NE(upstreamConsumer, nullptr);
 
   auto ended = upstreamConsumer->beginSubgroup(0, 0, 0);
   ASSERT_TRUE(ended.hasValue());
-  (void)ended.value()->endOfTrackAndGroup(0);
+  EXPECT_TRUE(ended.value()->endOfTrackAndGroup(0).hasValue());
   driveIfMultiThread();
 
   // The cache refuses group 1 on the relay's thread; the next write on the publisher's
@@ -418,10 +461,16 @@ TEST_P(MoQRelayTest, ARelayChainFailureDoesNotEndTheTrack) {
   auto refused = upstreamConsumer->beginSubgroup(1, 0, 0);
   ASSERT_TRUE(refused.hasValue());
   driveIfMultiThread();
-  (void)refused.value()->object(0, folly::IOBuf::copyBuffer("x"));
+  EXPECT_TRUE(refused.value()->object(0, folly::IOBuf::copyBuffer("x")).hasValue())
+      << "the publisher's forwarder should still accept the publisher's objects";
   driveIfMultiThread();
 
-  EXPECT_FALSE(unsubscribed->load());
+  // The entry outlives its relay chain, which no longer counts what the publisher sends.
+  auto countedBefore = objectsReceived();
+  ASSERT_TRUE(countedBefore.has_value()) << "the relay dropped the track's entry";
+  EXPECT_TRUE(refused.value()->object(1, folly::IOBuf::copyBuffer("y")).hasValue());
+  driveIfMultiThread();
+  EXPECT_EQ(objectsReceived(), countedBefore) << "the relay chain was not dropped";
 
   // A subscriber on a thread with no copy of the track needs the relay's entry; a second
   // upstream SUBSCRIBE would break Times(1).
@@ -441,6 +490,8 @@ TEST_P(MoQRelayTest, ARelayChainFailureDoesNotEndTheTrack) {
   }
   probeAux.evb->runInEventBaseThreadAndWait([&] { removeSession(probeSession); });
 
+  (void)refused.value()->endOfSubgroup();
+  driveIfMultiThread();
   removeSession(subSession);
   removeSession(publisherSession);
   drainExecs(4);
