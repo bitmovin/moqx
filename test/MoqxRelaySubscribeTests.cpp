@@ -287,9 +287,10 @@ TEST_P(MoQRelayTest, ASubscriberJoiningAPausedTrackGetsTheNewestLargest) {
     auto consumer = createMockConsumer();
     ON_CALL(*consumer, beginSubgroup(_, _, _, _))
         .WillByDefault([this](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
-          return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(
-              createMockSubgroupConsumer()
-          );
+          auto sg = createMockSubgroupConsumer();
+          ON_CALL(*sg, object(_, _, _, _))
+              .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+          return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
         });
     return consumer;
   };
