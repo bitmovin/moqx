@@ -354,6 +354,98 @@ TEST_P(MoQRelayTest, LateEventsFromAReplacedForwarderLeaveItsSuccessorAlone) {
   drainExecs(4);
 }
 
+// In LocalForwarder mode the relay's own chain (ingest counters, top-N, cache) hangs off the
+// publisher's forwarder as a passive subscriber. When that chain fails a subgroup, the
+// forwarder drops it with a PUBLISH_DONE, as it would any subscriber that errors. The track
+// has not ended: the publisher and the real subscribers carry on. Taking it for the end, the
+// relay dropped the track's entry while the publisher's forwarder stayed installed, and every
+// later subscriber that needed a first setup was refused with "publisher forwarder already
+// installed". On the deployed relay the cache refused the groups of a live catalog track;
+// here the cache refuses a group that follows an END_OF_TRACK.
+TEST_P(MoQRelayTest, ARelayChainFailureDoesNotEndTheTrack) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF feeds the relay chain from the publisher's forwarder";
+  }
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
+
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  std::shared_ptr<TrackConsumer> upstreamConsumer;
+  auto unsubscribed = std::make_shared<std::atomic<bool>>(false);
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .Times(1)
+      .WillOnce([&](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
+        SubscribeOk ok;
+        ok.requestID = RequestID(1);
+        ok.trackAlias = TrackAlias(1);
+        ok.expires = std::chrono::milliseconds(0);
+        ok.groupOrder = GroupOrder::OldestFirst;
+        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+        ON_CALL(*handle, unsubscribe()).WillByDefault([unsubscribed] {
+          unsubscribed->store(true);
+        });
+        upstreamConsumer = std::move(consumer);
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+        );
+      });
+
+  auto acceptingConsumer = [this] {
+    auto consumer = createMockConsumer();
+    ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+        .WillByDefault([this](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+          auto sg = createMockSubgroupConsumer();
+          ON_CALL(*sg, object(_, _, _, _))
+              .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+          return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
+        });
+    return consumer;
+  };
+
+  subscribeToTrack(subSession, kTestTrackName, acceptingConsumer(), RequestID(0));
+  ASSERT_NE(upstreamConsumer, nullptr);
+
+  auto ended = upstreamConsumer->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(ended.hasValue());
+  (void)ended.value()->endOfTrackAndGroup(0);
+  driveIfMultiThread();
+
+  // The cache refuses group 1 on the relay's thread; the next write on the publisher's
+  // thread reports it, and the forwarder drops the relay chain.
+  auto refused = upstreamConsumer->beginSubgroup(1, 0, 0);
+  ASSERT_TRUE(refused.hasValue());
+  driveIfMultiThread();
+  (void)refused.value()->object(0, folly::IOBuf::copyBuffer("x"));
+  driveIfMultiThread();
+
+  EXPECT_FALSE(unsubscribed->load());
+
+  // A subscriber on a thread with no copy of the track needs the relay's entry; a second
+  // upstream SUBSCRIBE would break Times(1).
+  auto& probeAux = makeAuxExec("probe-iothread");
+  auto probeSession = createMockSessionOn(probeAux.exec);
+  auto probe = launchSubscribeOn(
+      probeAux.evb,
+      probeSession,
+      makeSubscribeRequest(RequestID(2)),
+      acceptingConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return probe.ready(); }));
+  auto probeHandle = probe.handle();
+  EXPECT_NE(probeHandle, nullptr) << "a new subscriber was refused after the relay chain failed";
+  if (probeHandle) {
+    getOrCreateMockState(probeSession)->subscribeHandles.push_back(probeHandle);
+  }
+  probeAux.evb->runInEventBaseThreadAndWait([&] { removeSession(probeSession); });
+
+  removeSession(subSession);
+  removeSession(publisherSession);
+  drainExecs(4);
+}
+
 // In LocalForwarder mode a subscriber thread's local forwarder pauses its channel from
 // the publisher's forwarder once nobody on that thread forwards. A subscriber that then
 // joins on that thread must still be told the publisher's newest object. A publisher that
