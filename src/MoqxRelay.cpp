@@ -1652,12 +1652,19 @@ SubscriptionRegistry::FilterChainResult MoqxRelay::buildFilterChain(
     // publisherExec. relayChainFilter (added by publish()) fans off to
     // topNFilter/termination/cache. The cache is the chain's last stage here, so a
     // group it refuses stops the cache alone, as it does where the cache is the
-    // forwarder's own passive subscriber; the ingest counters and top-N go on.
+    // forwarder's own passive subscriber; the ingest counters and top-N go on. Its
+    // copy of the track goes too, so FETCHes go upstream instead of being answered
+    // from the state it refused the group on.
     std::shared_ptr<TrackConsumer> chainEnd = std::make_shared<moxygen::NullTrackConsumer>();
     if (cache_) {
       chainEnd = std::make_shared<DetachOnErrorConsumer>(
           cache_->makePassiveConsumer(ftn),
-          "The cache of " + ftn.describe()
+          "The cache of " + ftn.describe(),
+          [relay = weak_from_this(), ftn] {
+            if (auto self = relay.lock()) {
+              self->purge(ftn);
+            }
+          }
       );
     }
     auto ingest = std::make_shared<IngestCounters>();

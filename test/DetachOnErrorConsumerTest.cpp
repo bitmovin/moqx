@@ -114,4 +114,16 @@ TEST_F(DetachOnErrorConsumerTest, PayloadStatusIsKeptAfterDetaching) {
   EXPECT_EQ(done.value(), ObjectPublishStatus::DONE);
 }
 
+TEST_F(DetachOnErrorConsumerTest, OnDetachRunsOnceOnTheFirstRefusal) {
+  int detached = 0;
+  consumer_ =
+      std::make_shared<DetachOnErrorConsumer>(inner_, "the test consumer", [&] { ++detached; });
+  EXPECT_TRUE(consumer_->objectStream(ObjectHeader{0, 0, 0}, nullptr).hasValue());
+  EXPECT_EQ(detached, 0);
+  EXPECT_CALL(*inner_, objectStream(_, _, _)).WillOnce(Return(refused()));
+  EXPECT_TRUE(consumer_->objectStream(ObjectHeader{1, 0, 0}, nullptr).hasValue());
+  EXPECT_TRUE(consumer_->objectStream(ObjectHeader{2, 0, 0}, nullptr).hasValue());
+  EXPECT_EQ(detached, 1);
+}
+
 } // namespace

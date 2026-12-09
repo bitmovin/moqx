@@ -11,6 +11,7 @@
 #include <folly/logging/xlog.h>
 #include <moxygen/MoQConsumers.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -20,16 +21,21 @@ namespace openmoq::moqx {
 
 // Feeds an optional consumer at the end of a chain and keeps its refusals out of
 // the chain. The first error it returns detaches it: its open subgroups are reset,
-// it is released, and every call answers success from then on, so the stages in
-// front of it carry on. This is what a forwarder does with a passive subscriber
-// that errors, for a consumer that is a chain's last stage instead.
+// it is released, onDetach runs, and every call answers success from then on, so
+// the stages in front of it carry on. This is what a forwarder does with a passive
+// subscriber that errors, for a consumer that is a chain's last stage instead.
 //
 // Single-threaded: every call comes from the one executor the chain runs on.
 class DetachOnErrorConsumer : public moxygen::TrackConsumer,
                               public std::enable_shared_from_this<DetachOnErrorConsumer> {
 public:
-  DetachOnErrorConsumer(std::shared_ptr<moxygen::TrackConsumer> downstream, std::string name)
-      : downstream_(std::move(downstream)), name_(std::move(name)) {}
+  DetachOnErrorConsumer(
+      std::shared_ptr<moxygen::TrackConsumer> downstream,
+      std::string name,
+      std::function<void()> onDetach = nullptr
+  )
+      : downstream_(std::move(downstream)), name_(std::move(name)), onDetach_(std::move(onDetach)) {
+  }
 
   bool attached() const { return downstream_ != nullptr; }
 
@@ -249,10 +255,14 @@ private:
       }
     }
     downstream_.reset();
+    if (auto onDetach = std::exchange(onDetach_, nullptr)) {
+      onDetach();
+    }
   }
 
   std::shared_ptr<moxygen::TrackConsumer> downstream_;
   std::string name_;
+  std::function<void()> onDetach_;
   std::vector<std::weak_ptr<Subgroup>> open_;
 };
 
