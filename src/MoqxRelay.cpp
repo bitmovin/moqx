@@ -878,12 +878,13 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithSession(
     XCHECK(chainForwarder) << "publishWithSession: null chainForwarder in non-LF mode";
     chainForwarder->setCallback(std::make_shared<WeakRelayForwarderCallback>(
         weak_from_this(),
-        ForwarderRef::Identity(chainForwarder)
+        ForwarderRef::Identity(chainForwarder),
+        /*endsTrack=*/false
     ));
     break;
   case Mode::LocalForwarder:
-    // Local forwarder already had its CrossExecForwarderCallback installed by
-    // publishFromPublisherExec (dispatches onEmpty to relayExec_); don't overwrite.
+    // Local forwarder already had its callback installed by publishFromPublisherExec
+    // (dispatches onEmpty and onPublishDone to relayExec_); don't overwrite.
     break;
   }
 
@@ -1619,9 +1620,9 @@ public:
   }
 
   folly::Expected<folly::Unit, MoQPublishError> publishDone(PublishDone pubDone) override {
-    // Notify relay that publisher is done - this will:
-    // 1. Remove from nodePtr->publishes
-    // 2. Clear subscription.handle
+    // Outside LocalForwarder mode the chain wraps the forwarder, so this is the source
+    // ending and the relay drops its state for the track. In LocalForwarder mode the
+    // publisher forwarder's callback does that instead.
     if (auto relay = endsTrack_ ? relay_.lock() : nullptr) {
       relay->onPublishDone(ftn_, source_);
     }

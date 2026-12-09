@@ -35,7 +35,7 @@ public:
   WeakRelayForwarderCallback(
       std::weak_ptr<MoqxRelay> relay,
       ForwarderRef::Identity source,
-      bool endsTrack = false
+      bool endsTrack
   )
       : relay_(std::move(relay)), source_(std::move(source)), endsTrack_(endsTrack) {}
 
