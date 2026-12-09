@@ -921,10 +921,11 @@ CO_TEST_F(MoqxCacheTest, TestLiveFetchRunsToUpstreamLargest) {
   cache_.setTrackState(kTestTrackName, AbsoluteLocation{1, 4}, noExtensions());
 
   expectUpstreamFetch({0, 5}, {1, 5}, 0, AbsoluteLocation{1, 5});
+  // The cached objects go out before fetch() returns.
+  expectFetchObjects({0, 0}, {1, 5}, true);
   auto res = co_await cache_.fetch(getFetch({0, 0}, {1, 5}), trackingConsumer_, upstream_);
   CO_ASSERT_TRUE(res.hasValue());
   EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{1, 5}));
-  expectFetchObjects({0, 0}, {1, 5}, true);
   co_await folly::coro::co_reschedule_on_current_executor;
   serveCacheRangeFromUpstream({0, 5}, {1, 5});
 }
@@ -2307,17 +2308,23 @@ CO_TEST_F(MoqxCacheTest, FetchFlushesMissRunBeforeWaiting) {
                   .start();
   co_await yieldUntil([&] { return upA != nullptr; });
 
-  // B waits on A's run and does not go upstream.
+  // B waits on A's run and does not go upstream. Its FETCH_OK waits for its
+  // first object, so it runs alongside while A's run is served.
   EXPECT_CALL(*consumerB, object(0, 0, 0, _, _, _, _));
   EXPECT_CALL(*consumerB, reset(_)).Times(0);
-  auto resB = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), consumerB, upstream_);
-  EXPECT_TRUE(resB.hasValue());
+  auto futB = folly::coro::co_withExecutor(
+                  exec,
+                  cache_.fetch(getFetch({0, 0}, {0, 1}), consumerB, upstream_)
+  )
+                  .start();
   co_await folly::coro::co_reschedule_on_current_executor;
   EXPECT_FALSE(doneB.ready());
 
   serveObjects(*upA, 0, 0, 5);
   upA->endOfFetch();
   co_await doneB;
+  auto resB = co_await std::move(futB);
+  EXPECT_TRUE(resB.hasValue());
   EXPECT_TRUE(upC->object(0, 0, 5, makeBuf(100), {}, false, true).hasValue());
   serveObjects(*upC, 0, 6, 10);
   upC->endOfFetch();
