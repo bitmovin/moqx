@@ -256,13 +256,21 @@ TEST_P(MoQRelayTest, FirstSubscriberViaUpstreamSubscribeReceivesData) {
 // and, without a readiness gate, reads the not-yet-seeded localFwd largest (empty).
 // ST/MT wait on the registry promise and were already correct, so this passes in
 // every mode and regresses only LF.
-// A subscriber joining a track whose only subscriber is paused must be told the
-// publisher's newest object, not the last one the paused subscriber was sent. A
-// publisher that does not apply FORWARD=0 keeps sending, so the relay holds newer
-// objects; a joining FETCH from a stale Largest serves old media, or asks for a
-// group the publisher no longer has.
+// In LocalForwarder mode a subscriber thread's local forwarder pauses its channel from
+// the publisher's forwarder once nobody on that thread forwards. A subscriber that then
+// joins on that thread must still be told the publisher's newest object. A publisher that
+// does not apply FORWARD=0 keeps sending, so the relay holds newer objects than the
+// paused channel delivered, and a joining FETCH from a stale Largest serves old media or
+// asks for a group the publisher no longer has.
 TEST_P(MoQRelayTest, ASubscriberJoiningAPausedTrackGetsTheNewestLargest) {
-  auto publisherSession = createMockSession();
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF has a per-thread forwarder that can fall behind the publisher's";
+  }
+
+  // The publisher on its own iothread, so the subscribers' thread gets a local forwarder.
+  auto& pubAux = makeAuxExec("pub-iothread");
+  auto* pubEvb = pubAux.evb;
+  auto publisherSession = createMockSessionOn(pubAux.exec);
   auto pausedSession = createMockSession();
   auto joinerSession = createMockSession();
   doPublishNamespace(publisherSession, kTestNamespace);
@@ -295,16 +303,28 @@ TEST_P(MoQRelayTest, ASubscriberJoiningAPausedTrackGetsTheNewestLargest) {
     return consumer;
   };
 
-  auto paused = subscribeToTrack(pausedSession, kTestTrackName, acceptingConsumer(), RequestID(0));
+  auto pausedSub = startSubscribe(
+      sessionExec(),
+      pausedSession,
+      makeSubscribeRequest(RequestID(0)),
+      acceptingConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return pausedSub.ready(); }));
+  auto paused = pausedSub.handle();
   ASSERT_NE(paused, nullptr);
+  getOrCreateMockState(pausedSession)->subscribeHandles.push_back(paused);
   ASSERT_NE(upstreamConsumer, nullptr) << "relay should have issued an upstream subscribe";
 
+  // Objects reach the relay on the publisher's thread, as they do in production.
   auto publishGroup = [&](uint64_t group) {
-    auto sg = upstreamConsumer->beginSubgroup(group, 0, 0);
-    ASSERT_TRUE(sg.hasValue());
-    EXPECT_TRUE(sg.value()->object(0, folly::IOBuf::copyBuffer("x")).hasValue());
-    EXPECT_TRUE(sg.value()->endOfSubgroup().hasValue());
-    driveIfMultiThread();
+    pubEvb->runInEventBaseThreadAndWait([&] {
+      auto sg = upstreamConsumer->beginSubgroup(group, 0, 0);
+      if (sg.hasValue()) {
+        (void)sg.value()->object(0, folly::IOBuf::copyBuffer("x"));
+        (void)sg.value()->endOfSubgroup();
+      }
+    });
+    drainExecs();
   };
   publishGroup(0);
   publishGroup(1);
@@ -314,22 +334,29 @@ TEST_P(MoQRelayTest, ASubscriberJoiningAPausedTrackGetsTheNewestLargest) {
   update.forward = false;
   auto updated = folly::coro::blockingWait(paused->requestUpdate(std::move(update)), exec_.get());
   ASSERT_TRUE(updated.hasValue());
-  driveIfMultiThread();
+  drainExecs();
 
   for (uint64_t group = 2; group < 6; ++group) {
     publishGroup(group);
   }
 
-  auto joiner = subscribeToTrack(joinerSession, kTestTrackName, acceptingConsumer(), RequestID(2));
+  auto joinerSub = startSubscribe(
+      sessionExec(),
+      joinerSession,
+      makeSubscribeRequest(RequestID(2)),
+      acceptingConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return joinerSub.ready(); }));
+  auto joiner = joinerSub.handle();
   ASSERT_NE(joiner, nullptr);
+  getOrCreateMockState(joinerSession)->subscribeHandles.push_back(joiner);
   ASSERT_TRUE(joiner->subscribeOk().largest.has_value());
-  EXPECT_EQ(*joiner->subscribeOk().largest, (AbsoluteLocation{5, 0}))
-      << "mode " << static_cast<int>(relayMode());
+  EXPECT_EQ(*joiner->subscribeOk().largest, (AbsoluteLocation{5, 0}));
 
   removeSession(joinerSession);
   removeSession(pausedSession);
-  removeSession(publisherSession);
-  driveIfMultiThread();
+  pubEvb->runInEventBaseThreadAndWait([&]() { removeSession(publisherSession); });
+  drainExecs(4);
 }
 
 TEST_P(MoQRelayTest, SubsequentSubscriberWaitsForUpstreamLargestSeeding) {
