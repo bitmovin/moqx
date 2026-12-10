@@ -837,6 +837,14 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithSession(
     chainForwarder = publisherRef.getIfOwned();
   }
 
+  // A new publication starts from a clean cache. A publisher that starts again numbers
+  // its groups from 0, and objects cached from the earlier one at the same Locations would
+  // collide with its own (Payload mismatch) or be served in their place.
+  if (cache_ && cache_->purge(pub.fullTrackName) > 0) {
+    XLOG(DBG1) << "Dropped the cached copy of " << pub.fullTrackName
+               << " left by an earlier publication";
+  }
+
   // Handle duplicate publisher at relay level before registering in the tree.
   auto publisherWrapped = maybeWrapPublisher(relayExec_, session);
   auto publishEntry = registry_.createFromPublish(

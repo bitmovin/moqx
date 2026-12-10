@@ -698,4 +698,58 @@ TEST_P(MoQRelayTest, NoRequestUpdateToAPublisherThatTakesNoRequests) {
   }
 }
 
+// A publisher that starts again numbers its groups from 0. What the relay cached from the
+// earlier publication would collide with the new objects at the same Locations, or be
+// served in their place, so a new PUBLISH starts the track's cache afresh.
+TEST_P(MoQRelayTest, ANewPublicationStartsFromACleanCache) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto publishGroupZero = [&](const std::string& payload) {
+    auto publisherSession = createMockSession();
+    doPublishNamespace(publisherSession, kTestNamespace);
+    auto consumer = doPublish(publisherSession, kTestTrackName);
+    EXPECT_NE(consumer, nullptr);
+    if (consumer) {
+      auto sg = consumer->beginSubgroup(0, 0, 0);
+      EXPECT_TRUE(sg.hasValue());
+      if (sg.hasValue()) {
+        EXPECT_TRUE(sg.value()->object(0, folly::IOBuf::copyBuffer(payload), {}, true).hasValue());
+      }
+    }
+    drainExecs();
+    return publisherSession;
+  };
+  auto first = publishGroupZero("first");
+  removeSession(first);
+  drainExecs();
+  auto second = publishGroupZero("second");
+  EXPECT_CALL(*second, fetch(_, _)).Times(0);
+
+  std::string served;
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  ON_CALL(*fetchConsumer, object(0, 0, 0, _, _, _, _))
+      .WillByDefault(
+          [&served](uint64_t, uint64_t, uint64_t, Payload payload, Extensions, bool, bool) {
+            served = payload ? payload->toString() : "";
+            return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
+          }
+      );
+  ON_CALL(*fetchConsumer, endOfFetch())
+      .WillByDefault(Return(folly::Expected<folly::Unit, MoQPublishError>(folly::unit)));
+  auto fetchSession = createMockSession();
+  withSessionContext(fetchSession, [&]() {
+    Fetch fetch(RequestID(0), kTestTrackName, AbsoluteLocation{0, 0}, AbsoluteLocation{0, 1});
+    auto res = folly::coro::blockingWait(
+        publisherInterface()->fetch(std::move(fetch), fetchConsumer),
+        exec_.get()
+    );
+    EXPECT_TRUE(res.hasValue());
+  });
+  drainExecs();
+  EXPECT_EQ(served, "second");
+
+  removeSession(fetchSession);
+  removeSession(second);
+  drainExecs();
+}
+
 } // namespace openmoq::moqx::test
