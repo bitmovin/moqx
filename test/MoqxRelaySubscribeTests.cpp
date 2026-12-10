@@ -600,6 +600,147 @@ TEST_P(MoQRelayTest, ASubscriberJoiningAPausedTrackGetsTheNewestLargest) {
   drainExecs(4);
 }
 
+// The catch-up above hops to other threads, and a player that switches back to a track it
+// just left sends its joining FETCH right behind the SUBSCRIBE. That FETCH must wait for
+// its own subscription rather than find none and go to the publisher unresolved, where a
+// publisher that granted no Request IDs never answers it.
+TEST_P(MoQRelayTest, AJoiningFetchWaitsForItsSubscribeToCatchUp) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF catches a per-thread forwarder up before a subscriber joins";
+  }
+
+  auto& pubAux = makeAuxExec("pub-iothread");
+  auto* pubEvb = pubAux.evb;
+  auto publisherSession = createMockSessionOn(pubAux.exec);
+  auto pausedSession = createMockSession();
+  auto joinerSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  std::shared_ptr<TrackConsumer> upstreamConsumer;
+  SubscribeOk upstreamOk;
+  upstreamOk.requestID = RequestID(1);
+  upstreamOk.trackAlias = TrackAlias(1);
+  upstreamOk.expires = std::chrono::milliseconds(0);
+  upstreamOk.groupOrder = GroupOrder::OldestFirst;
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .WillOnce([&upstreamConsumer,
+                 upstreamOk](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
+        upstreamConsumer = std::move(consumer);
+        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+        );
+      });
+  auto upstreamFetch = std::make_shared<Fetch>();
+  auto upstreamFetched = std::make_shared<std::atomic<bool>>(false);
+  EXPECT_CALL(*publisherSession, fetch(_, _))
+      .WillOnce([upstreamFetch, upstreamFetched](Fetch f, std::shared_ptr<FetchConsumer> consumer) {
+        *upstreamFetch = std::move(f);
+        upstreamFetched->store(true);
+        consumer->endOfFetch();
+        return folly::coro::makeTask<Publisher::FetchResult>(std::make_shared<MockFetchHandle>(
+            FetchOk{RequestID(0), GroupOrder::OldestFirst, 0, AbsoluteLocation{5, 1}, {}}
+        ));
+      });
+
+  auto acceptingConsumer = [this] {
+    auto consumer = createMockConsumer();
+    ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+        .WillByDefault([this](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+          auto sg = createMockSubgroupConsumer();
+          ON_CALL(*sg, object(_, _, _, _))
+              .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+          return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
+        });
+    return consumer;
+  };
+
+  auto pausedSub = startSubscribe(
+      sessionExec(),
+      pausedSession,
+      makeSubscribeRequest(RequestID(0)),
+      acceptingConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return pausedSub.ready(); }));
+  auto paused = pausedSub.handle();
+  ASSERT_NE(paused, nullptr);
+  getOrCreateMockState(pausedSession)->subscribeHandles.push_back(paused);
+  ASSERT_NE(upstreamConsumer, nullptr) << "relay should have issued an upstream subscribe";
+
+  auto publishGroup = [&](uint64_t group) {
+    pubEvb->runInEventBaseThreadAndWait([&] {
+      auto sg = upstreamConsumer->beginSubgroup(group, 0, 0);
+      if (sg.hasValue()) {
+        (void)sg.value()->object(0, folly::IOBuf::copyBuffer("x"));
+        (void)sg.value()->endOfSubgroup();
+      }
+    });
+    drainExecs();
+  };
+  publishGroup(0);
+  publishGroup(1);
+  RequestUpdate update;
+  update.requestID = RequestID(0);
+  update.forward = false;
+  auto updated = folly::coro::blockingWait(paused->requestUpdate(std::move(update)), exec_.get());
+  ASSERT_TRUE(updated.hasValue());
+  drainExecs();
+  for (uint64_t group = 2; group < 6; ++group) {
+    publishGroup(group);
+  }
+
+  // Hold the relay thread so the SUBSCRIBE stays in its catch-up while the FETCH arrives.
+  RelayGate gate(relayEvb_);
+  auto joinerSub = startSubscribe(
+      sessionExec(),
+      joinerSession,
+      makeSubscribeRequest(RequestID(2)),
+      acceptingConsumer()
+  );
+  // Only the session executor: drive() would wait on the gated relay thread.
+  exec_->driveSessionExecOnly();
+  ASSERT_FALSE(joinerSub.ready());
+
+  Fetch joiningFetch(RequestID(4), RequestID(2), /*joiningStart=*/0, FetchType::RELATIVE_JOINING);
+  joiningFetch.fullTrackName = kTestTrackName;
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  ON_CALL(*fetchConsumer, endOfFetch())
+      .WillByDefault(Return(folly::Expected<folly::Unit, MoQPublishError>(folly::unit)));
+  auto fetchResult = std::make_shared<folly::Try<Publisher::FetchResult>>();
+  auto fetchDone = std::make_shared<std::atomic<bool>>(false);
+  withSessionContext(joinerSession, [&]() {
+    auto task = publisherInterface()->fetch(std::move(joiningFetch), fetchConsumer);
+    co_withExecutor(
+        folly::getKeepAliveToken(sessionExec()),
+        folly::coro::co_invoke(
+            [t = std::move(task), fetchResult, fetchDone]() mutable -> folly::coro::Task<void> {
+              *fetchResult = co_await folly::coro::co_awaitTry(std::move(t));
+              fetchDone->store(true);
+            }
+        )
+    ).start();
+  });
+  exec_->driveSessionExecOnly();
+  gate.release();
+
+  ASSERT_TRUE(driveUntil([&] { return joinerSub.ready() && fetchDone->load(); }));
+  auto joiner = joinerSub.handle();
+  ASSERT_NE(joiner, nullptr);
+  getOrCreateMockState(joinerSession)->subscribeHandles.push_back(joiner);
+  ASSERT_TRUE(fetchResult->hasValue());
+  EXPECT_TRUE(fetchResult->value().hasValue());
+  ASSERT_TRUE(driveUntil([&] { return upstreamFetched->load(); }));
+  auto [standalone, joining] = fetchType(*upstreamFetch);
+  EXPECT_EQ(joining, nullptr) << "the joining FETCH reached the publisher unresolved";
+  ASSERT_NE(standalone, nullptr);
+  EXPECT_EQ(standalone->start, (AbsoluteLocation{5, 0}));
+
+  removeSession(joinerSession);
+  removeSession(pausedSession);
+  pubEvb->runInEventBaseThreadAndWait([&]() { removeSession(publisherSession); });
+  drainExecs(4);
+}
+
 // Regression: a second subscriber that arrives while a first subscriber's upstream
 // SUBSCRIBE is still in flight must observe the upstream-seeded largest. In
 // LocalForwarderMT the second takes the acquireLocalForwarder isNew=false fast path

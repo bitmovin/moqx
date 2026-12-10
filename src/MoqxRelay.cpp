@@ -23,6 +23,7 @@
 #include "relay/TrackStatsFilter.h"
 #include "relay/WeakRelayForwarderCallback.h"
 #include <folly/Random.h>
+#include <folly/ScopeGuard.h>
 #include <folly/container/F14Set.h>
 #include <folly/coro/Collect.h>
 #include <moxygen/MoQFilters.h>
@@ -213,12 +214,33 @@ public:
   folly::coro::Task<FetchResult>
   fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override {
     auto session = moxygen::MoQSession::getRequestSession();
+    if (auto setup = relay_->subscribeInProgress(fetch, *session)) {
+      return fetchAfterSubscribe(
+          std::move(*setup),
+          std::move(fetch),
+          std::move(session),
+          std::move(consumer)
+      );
+    }
     auto resolved = relay_->fetchOnSubscriberExec(std::move(fetch), session);
     // Joining resolved/deferred on subscriberExec; base filter wraps + hops to relayExec_.
     return PublisherCrossExecFilter::fetch(std::move(resolved), std::move(consumer));
   }
 
 private:
+  // A joining FETCH pipelined behind its SUBSCRIBE resolves once that subscription is set
+  // up, back on this thread.
+  folly::coro::Task<FetchResult> fetchAfterSubscribe(
+      folly::SemiFuture<folly::Unit> setup,
+      moxygen::Fetch fetch,
+      std::shared_ptr<moxygen::MoQSession> session,
+      std::shared_ptr<moxygen::FetchConsumer> consumer
+  ) {
+    co_await folly::coro::co_awaitTry(std::move(setup));
+    auto resolved = relay_->fetchOnSubscriberExec(std::move(fetch), session);
+    co_return co_await PublisherCrossExecFilter::fetch(std::move(resolved), std::move(consumer));
+  }
+
   std::shared_ptr<MoqxRelay> relay_;
 };
 
@@ -2376,6 +2398,17 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
 ) {
   const auto& ftn = subReq.fullTrackName;
 
+  // A joining FETCH pipelined behind this SUBSCRIBE waits for its setup (subscribeInProgress).
+  auto setupDone = std::make_shared<folly::SharedPromise<folly::Unit>>();
+  {
+    auto& inProgress = *tlSubscribesInProgress_;
+    std::erase_if(inProgress, [](const auto& entry) { return entry.second->isFulfilled(); });
+    inProgress.emplace(SubscribeKey{session.get(), subReq.requestID.value}, setupDone);
+  }
+  SCOPE_EXIT {
+    setupDone->setValue();
+  };
+
   // Join before the relay hop: serializes same-iothread races.
   auto* localReg = &localRegistry();
   auto joined = localReg->join(ftn, [&] { return std::make_shared<MoQForwarder>(ftn); });
@@ -2694,6 +2727,26 @@ MoqxRelay::trackStatusOnSubscriberExec(const TrackStatus& req) {
   }
   // A forwarding local subscriber implies the upstream sub is live.
   return Publisher::TrackStatusResult(buildTrackStatusOk(*localFwd, /*hasHandle=*/true, req));
+}
+
+std::optional<folly::SemiFuture<folly::Unit>>
+MoqxRelay::subscribeInProgress(Fetch& fetch, const MoQSession& session) {
+  auto [standalone, joining] = fetchType(fetch);
+  if (!joining || !joining->joiningRequestID) {
+    return std::nullopt;
+  }
+  auto& inProgress = *tlSubscribesInProgress_;
+  auto it = inProgress.find(SubscribeKey{&session, joining->joiningRequestID->value});
+  if (it == inProgress.end()) {
+    return std::nullopt;
+  }
+  if (it->second->isFulfilled()) {
+    inProgress.erase(it);
+    return std::nullopt;
+  }
+  XLOG(DBG1) << "Joining fetch waits for its subscribe to " << fetch.fullTrackName
+             << " reqID=" << joining->joiningRequestID->value;
+  return it->second->getSemiFuture();
 }
 
 Fetch MoqxRelay::fetchOnSubscriberExec(Fetch fetch, const std::shared_ptr<MoQSession>& session) {

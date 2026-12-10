@@ -624,6 +624,13 @@ private:
   moxygen::Fetch
   fetchOnSubscriberExec(moxygen::Fetch fetch, const std::shared_ptr<moxygen::MoQSession>& session);
 
+  // When `fetch` joins a SUBSCRIBE of `session` that this thread is still setting up, the
+  // setup to wait for: a joining FETCH pipelined behind its SUBSCRIBE resolves against that
+  // subscription. The setup can wait on other threads (a paused forwarder is caught up
+  // first), and until it is done the session has no subscriber to resolve against.
+  std::optional<folly::SemiFuture<folly::Unit>>
+  subscribeInProgress(moxygen::Fetch& fetch, const moxygen::MoQSession& session);
+
   // Impl methods — run on relayExec_ when set, or inline when relayExec_==nullptr.
   folly::coro::Task<SubscribeResult>
   subscribeImpl(moxygen::SubscribeRequest subReq, std::shared_ptr<moxygen::TrackConsumer> consumer);
@@ -703,6 +710,12 @@ private:
 
   bool useLocalForwarders_{false};
   folly::ThreadLocalPtr<LocalForwarderRegistry> tlForwarders_;
+  // SUBSCRIBEs being set up on this thread, by session and Request ID (subscribeInProgress).
+  // An entry's promise is fulfilled when its setup ends; fulfilled entries are dropped by the
+  // next insert or lookup on the thread.
+  using SubscribeKey = std::pair<const moxygen::MoQSession*, uint64_t>;
+  folly::ThreadLocal<std::map<SubscribeKey, std::shared_ptr<folly::SharedPromise<folly::Unit>>>>
+      tlSubscribesInProgress_;
 
   stats::TrackStatsRegistry trackStats_;
 
