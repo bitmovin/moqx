@@ -332,6 +332,11 @@ moqx_add_gtest(moqx_peer_requests_test
   LIBS moqx_core moqx_test_main GTest::gmock
 )
 
+moqx_add_gtest(moqx_publish_done_wire_filter_test
+  SRCS PublishDoneWireFilterTest.cpp
+  LIBS moqx_core moqx_test_main GTest::gmock
+)
+
 moqx_add_gtest(moqx_local_forwarder_registry_test
   SRCS LocalForwarderRegistryTest.cpp
   LIBS moqx_core moqx_test_main GTest::gmock

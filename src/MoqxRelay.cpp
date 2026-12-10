@@ -17,6 +17,7 @@
 #include "relay/InitialTrackState.h"
 #include "relay/LocalForwarderCallback.h"
 #include "relay/NullConsumers.h"
+#include "relay/PublishDoneWireFilter.h"
 #include "relay/PublisherCrossExecFilter.h"
 #include "relay/SubscriberCrossExecFilter.h"
 #include "relay/TrackEventCallback.h"
@@ -754,7 +755,9 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
       }
   );
 
-  auto consumer = std::static_pointer_cast<TrackConsumer>(std::move(localPubFwd));
+  auto consumer = std::static_pointer_cast<TrackConsumer>(
+      std::make_shared<PublishDoneWireFilter>(std::move(localPubFwd))
+  );
   return PublishConsumerAndReplyTask{std::move(consumer), std::move(reply)};
 }
 
@@ -818,7 +821,7 @@ MoqxRelay::publish(PublishRequest pub, std::shared_ptr<Publisher::SubscriptionHa
     return folly::makeUnexpected(setup.error());
   }
   return PublishConsumerAndReplyTask{
-      std::move(setup.value().consumer),
+      std::make_shared<PublishDoneWireFilter>(std::move(setup.value().consumer)),
       folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
           folly::Expected<PublishOk, PublishError>(std::move(setup.value().publishOk))
       )
@@ -2087,8 +2090,10 @@ MoqxRelay::subscribeUpstreamAndApplyOk(
     RequestID clientRequestID
 ) {
   auto params = upstreamSubReq.params; // copy before upstreamSubReq is moved
-  auto subRes =
-      co_await upstream->subscribe(std::move(upstreamSubReq), std::move(upstreamConsumer));
+  auto subRes = co_await upstream->subscribe(
+      std::move(upstreamSubReq),
+      std::make_shared<PublishDoneWireFilter>(std::move(upstreamConsumer))
+  );
   if (subRes.hasError()) {
     co_return folly::makeUnexpected(SubscribeError{
         clientRequestID,
