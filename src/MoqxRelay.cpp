@@ -937,7 +937,8 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithSession(
   // Forward if there are direct subscribers OR TRACK_FILTER subscribers
   // (PropertyRanking needs objects to evaluate property values for ranking).
   // When subscribers join later via subscribeNamespace, forwardChanged() sends REQUEST_UPDATE.
-  bool shouldForward = (nSubscribers > 0) || hasTrackFilterSub;
+  // A publisher that takes no requests could never be resumed, so it is never paused.
+  bool shouldForward = (nSubscribers > 0) || hasTrackFilterSub || !acceptsRequests(session);
 
   return PublishSetup{
       publishEntry.consumer,
@@ -2745,13 +2746,19 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
   // namespace-level publisher, matching subscribeImpl's resolution order.
   auto fetchView = registry_.getFetchView(fetch.fullTrackName);
   std::shared_ptr<Publisher> upstreamPublisher;
+  bool upstreamAcceptsRequests = true;
   if (fetchView) {
     upstreamPublisher = fetchView->publisher;
+    upstreamAcceptsRequests = acceptsRequests(fetchView->upstream);
   } else {
-    upstreamPublisher = findUpstreamPublisher(fetch.fullTrackName.trackNamespace);
-    if (!upstreamPublisher && upstream_) {
+    auto publisherSession = namespaceTree_.findPublisherSession(fetch.fullTrackName.trackNamespace);
+    if (!publisherSession && upstream_) {
       co_await upstream_->waitForConnected(kUpstreamConnectWaitTimeout);
-      upstreamPublisher = findUpstreamPublisher(fetch.fullTrackName.trackNamespace);
+      publisherSession = namespaceTree_.findPublisherSession(fetch.fullTrackName.trackNamespace);
+    }
+    if (publisherSession) {
+      upstreamAcceptsRequests = acceptsRequests(publisherSession);
+      upstreamPublisher = maybeWrapPublisher(relayExec_, std::move(publisherSession));
     }
   }
   if (!upstreamPublisher) {
@@ -2760,6 +2767,13 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
     );
   }
   fetch.priority = kDefaultUpstreamPriority;
+
+  if (!upstreamAcceptsRequests && (!cache_ || joining)) {
+    // Only the publisher could answer this one, and it may not be asked.
+    co_return folly::makeUnexpected(FetchError(
+        {fetch.requestID, FetchErrorCode::NOT_SUPPORTED, "the track's publisher takes no requests"}
+    ));
+  }
 
   if (!cache_ || joining) {
     // We can't use the cache on an unresolved joining fetch - we don't know
@@ -2771,8 +2785,12 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
     }
     co_return co_await upstreamPublisher->fetch(std::move(fetch), std::move(consumer));
   }
-  co_return co_await cache_
-      ->fetch(std::move(fetch), std::move(consumer), std::move(upstreamPublisher));
+  co_return co_await cache_->fetch(
+      std::move(fetch),
+      std::move(consumer),
+      std::move(upstreamPublisher),
+      upstreamAcceptsRequests
+  );
 }
 
 folly::coro::Task<std::optional<TrackStatusOk>>
@@ -2956,6 +2974,11 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const ForwarderRef::Identi
   XCHECK(upstreamView->publisherExec);
   if (upstreamView->isPublish) {
     // if it's publish, don't unsubscribe, just subscribeUpdate forward=false
+    if (!acceptsRequests(upstreamView->upstream)) {
+      // Nothing could resume it later either: it keeps sending, and the cache keeps it.
+      XLOG(DBG1) << "Leaving " << ftn << " forwarding: its publisher takes no requests";
+      return;
+    }
     XLOG(DBG1) << "Updating upstream subscription forward=false";
     launchUpdate(
         upstreamView->publisherExec,
@@ -2996,6 +3019,10 @@ void MoqxRelay::forwardChangedImpl(
     XLOG(DBG4) << "Ignoring forward change for " << ftn << " - publisher terminated";
     return;
   }
+  if (!acceptsRequests(upstreamView->upstream)) {
+    XLOG(DBG1) << "Ignoring forward change for " << ftn << " - its publisher takes no requests";
+    return;
+  }
   XLOG(INFO) << "Updating forward for " << ftn << " forward=" << forward;
 
   // handle non-null (checked above) implies upstream is live, so publisherExec is set.
@@ -3021,6 +3048,10 @@ void MoqxRelay::newGroupRequestedImpl(
   if (!upstreamView->forwarder.refersTo(source)) {
     XLOG(INFO) << "Ignoring NEW_GROUP_REQUEST for " << ftn
                << " from a forwarder the relay replaced";
+    return;
+  }
+  if (!acceptsRequests(upstreamView->upstream)) {
+    XLOG(DBG1) << "Ignoring NEW_GROUP_REQUEST for " << ftn << " - its publisher takes no requests";
     return;
   }
   XLOG(INFO) << "New group request detected for " << ftn;

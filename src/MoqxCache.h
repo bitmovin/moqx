@@ -60,10 +60,17 @@ public:
   //
   // MoqxCache internally coalesces multiple concurrent upstream requests for the
   // same object.
+  //
+  // Without `upstreamAcceptsRequests` (the publisher granted no Request IDs),
+  // nothing is asked of upstream: objects still arriving on the live track are
+  // waited for a little, and every other miss is left out of the response. Draft 16
+  // would mark those as End of Unknown Range, which moxygen cannot write. A track
+  // with nothing cached is refused.
   folly::coro::Task<moxygen::Publisher::FetchResult> fetch(
       moxygen::Fetch fetch,
       std::shared_ptr<moxygen::FetchConsumer> consumer,
-      std::shared_ptr<moxygen::Publisher> upstream
+      std::shared_ptr<moxygen::Publisher> upstream,
+      bool upstreamAcceptsRequests = true
   );
 
   void clear() {
@@ -338,6 +345,10 @@ private:
     // Find the unprocessed FetchWriteback covering a location, or nullptr
     FetchWriteback* findFetchInProgress(moxygen::AbsoluteLocation loc);
 
+    // Whether the object at `loc` is still on its way in from the live track: begun
+    // and not yet complete, or past the newest object so far.
+    bool isArriving(moxygen::AbsoluteLocation loc) const;
+
     // Returns true if track can be evicted (not live, no active fetches)
     bool canEvict() const { return liveWritebackCount == 0 && fetchesInProgress.empty(); }
 
@@ -376,6 +387,14 @@ private:
     const moxygen::AbsoluteLocation* operator->() const;
     void invalidate();
     bool isValid() const;
+    // Drops the groups looked up so far, which a wait may have made stale: one that
+    // did not exist then may exist now.
+    void forgetGroups() {
+      cachedGroupId_ = moxygen::kLocationMax.group;
+      cachedGroupPtr_ = nullptr;
+      cachedEndGroupId_ = moxygen::kLocationMax.group;
+      cachedEndGroupPtr_ = nullptr;
+    }
 
     const moxygen::AbsoluteLocation minLocation;
     const moxygen::AbsoluteLocation maxLocation;
@@ -436,7 +455,8 @@ private:
   CacheEntry* getCachedObjectMaybe(CacheTrack& track, moxygen::AbsoluteLocation obj, TimePoint now);
 
   // Runs fetchImpl for a fetch whose FETCH_OK is held, then lets FETCH_OK go
-  // or refuses the fetch if nothing was sent.
+  // or refuses the fetch if nothing was sent. In both, a null `upstream` means
+  // misses are not fetched (fetch()'s upstreamAcceptsRequests).
   folly::coro::Task<void> fetchHoldingOk(
       std::shared_ptr<FetchHandle> fetchHandle,
       moxygen::Fetch fetch,

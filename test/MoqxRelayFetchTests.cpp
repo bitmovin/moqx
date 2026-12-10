@@ -246,4 +246,29 @@ TEST_P(MoQRelayTest, JoiningFetchAgainstPublish) {
   driveIfMultiThread();
 }
 
+// Only the publisher could answer a FETCH the relay has no cache for. When that
+// publisher granted no Request IDs it may not be asked, and moxygen would ask anyway
+// and wait for an answer that may never come: the FETCH fails at once instead.
+TEST_P(MoQRelayTest, FetchFailsAtOnceWhenThePublisherTakesNoRequests) {
+  relay_->setPeerAcceptsRequests([](const MoQSession&) { return false; });
+  auto trackPublisher = createMockSession();
+  auto fetchSession = createMockSession();
+  doPublishNamespace(trackPublisher, kTestNamespace);
+  doPublish(trackPublisher, kTestTrackName, /*addToState=*/true);
+  EXPECT_CALL(*trackPublisher, fetch(_, _)).Times(0);
+
+  Fetch fetch(RequestID(0), kTestTrackName, AbsoluteLocation{0, 0}, AbsoluteLocation{1, 0});
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  withSessionContext(fetchSession, [&]() {
+    auto task = publisherInterface()->fetch(std::move(fetch), fetchConsumer);
+    auto res = folly::coro::blockingWait(std::move(task), exec_.get());
+    ASSERT_FALSE(res.hasValue());
+    EXPECT_EQ(res.error().errorCode, FetchErrorCode::NOT_SUPPORTED);
+  });
+
+  removeSession(trackPublisher);
+  removeSession(fetchSession);
+  driveIfMultiThread();
+}
+
 } // namespace openmoq::moqx::test

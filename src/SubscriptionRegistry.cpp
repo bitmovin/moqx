@@ -200,7 +200,8 @@ SubscriptionRegistry::getUpstreamView(const moxygen::FullTrackName& ftn) const {
       rsub.requestID,
       rsub.upstream ? rsub.upstream->getExecutor() : nullptr,
       rsub.isPublish,
-      rsub.promise.isFulfilled()
+      rsub.promise.isFulfilled(),
+      rsub.upstream
   };
 }
 
@@ -211,7 +212,13 @@ SubscriptionRegistry::getFetchView(const moxygen::FullTrackName& ftn) const {
     return std::nullopt;
   }
   const auto& rsub = it->second;
-  return FetchView{rsub.forwarder, rsub.publisher, rsub.requestID, rsub.promise.isFulfilled()};
+  return FetchView{
+      rsub.forwarder,
+      rsub.publisher,
+      rsub.requestID,
+      rsub.promise.isFulfilled(),
+      rsub.upstream
+  };
 }
 
 ForwarderRef SubscriptionRegistry::onPublisherTerminated(const moxygen::FullTrackName& ftn) {

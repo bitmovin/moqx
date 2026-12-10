@@ -17,6 +17,7 @@
 #include "relay/ChannelSubscriber.h"
 #include "relay/ForwarderRef.h"
 #include "relay/LocalForwarderRegistry.h"
+#include "relay/PeerRequests.h"
 #include "relay/PropertyRanking.h"
 #include "relay/RelayExecUtil.h"
 #include "stats/TrackStatsRegistry.h"
@@ -27,9 +28,13 @@
 #include <folly/ThreadLocal.h>
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
+#include <folly/futures/SharedPromise.h>
+#include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace openmoq::moqx {
@@ -114,6 +119,11 @@ public:
   // later subscriptions.
   void setAbrStatsHeader(config::AbrStatsHeaderConfig cfg) { abrStatsHeader_ = std::move(cfg); }
   const config::AbrStatsHeaderConfig& abrStatsHeader() const { return abrStatsHeader_; }
+
+  // How the relay tells whether a publisher's session may be sent requests
+  // (relay/PeerRequests.h). Replaceable because a test's session has no SETUP.
+  using PeerAcceptsRequests = std::function<bool(const moxygen::MoQSession&)>;
+  void setPeerAcceptsRequests(PeerAcceptsRequests fn) { peerAcceptsRequests_ = std::move(fn); }
 
   // Set to 0 until pause/resume forwarding callbacks are wired in PropertyRanking;
   // a non-zero value without those callbacks is just topN+N with no benefit.
@@ -704,6 +714,13 @@ private:
   // enabled; see relay/AbrStatsFilter.h. Set once at construction time by the
   // context, before any session arrives.
   config::AbrStatsHeaderConfig abrStatsHeader_;
+  PeerAcceptsRequests peerAcceptsRequests_{[](const moxygen::MoQSession& session) {
+    return openmoq::moqx::peerAcceptsRequests(session);
+  }};
+  // False only for a session whose peer granted no Request IDs; no session asks nothing.
+  bool acceptsRequests(const std::shared_ptr<moxygen::MoQSession>& session) const {
+    return !session || peerAcceptsRequests_(*session);
+  }
   std::chrono::milliseconds activityThreshold_{kDefaultActivityThreshold};
 };
 

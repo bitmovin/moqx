@@ -10,6 +10,7 @@
 #include "MoqxCache.h"
 #include "relay/NullConsumers.h"
 #include <algorithm>
+#include <folly/coro/Sleep.h>
 #include <folly/logging/xlog.h>
 #include <iterator>
 #include <moxygen/MoQTrackProperties.h>
@@ -27,6 +28,11 @@ constexpr uint64_t kMaxGapValidation = 100;
 // Cap on how many retained objects one subscribe may replay. Bounds the inline
 // work a single late subscriber can cost the executor it landed on.
 constexpr size_t kMaxReplayObjects = 256;
+
+// A fetch whose misses may not be asked of upstream waits this long, in all, for
+// objects still arriving on the live track, checking at this interval.
+constexpr std::chrono::milliseconds kArrivalWait{2000};
+constexpr std::chrono::milliseconds kArrivalPoll{10};
 
 // On the wire an end object of 0 asks for all of the end group; every other
 // value is already one past the last object.  Everything inside the cache
@@ -980,6 +986,21 @@ MoqxCache::FetchWriteback* MoqxCache::CacheTrack::findFetchInProgress(AbsoluteLo
   return nullptr;
 }
 
+bool MoqxCache::CacheTrack::isArriving(AbsoluteLocation loc) const {
+  if (liveWritebackCount == 0 || endOfTrack) {
+    return false;
+  }
+  if (!largestGroupAndObject || loc > *largestGroupAndObject) {
+    return true;
+  }
+  auto groupIt = groups.find(loc.group);
+  if (groupIt == groups.end() || !groupIt->second) {
+    return false;
+  }
+  auto objIt = groupIt->second->objects.find(loc.object);
+  return objIt != groupIt->second->objects.end() && !objIt->second->complete;
+}
+
 // Caches incoming objects and forwards them to the consumer. Handles gaps in
 // the range by marking NonExistent objects.
 class MoqxCache::FetchWriteback : public FetchConsumer {
@@ -1430,10 +1451,24 @@ std::shared_ptr<TrackConsumer> MoqxCache::getSubscribeWriteback(
 folly::coro::Task<Publisher::FetchResult> MoqxCache::fetch(
     Fetch fetch,
     std::shared_ptr<FetchConsumer> consumer,
-    std::shared_ptr<Publisher> upstream
+    std::shared_ptr<Publisher> upstream,
+    bool upstreamAcceptsRequests
 ) {
   auto standalone = std::get_if<StandaloneFetch>(&fetch.args);
   XCHECK(standalone);
+  if (!upstreamAcceptsRequests) {
+    // From here on a null upstream means misses are not fetched.
+    upstream = nullptr;
+    auto cachedIt = cache_.find(fetch.fullTrackName);
+    if (cachedIt == cache_.end() || !cachedIt->second->largestGroupAndObject) {
+      XLOG(DBG1) << "Fetch refused: nothing cached, and the track's publisher takes no requests";
+      co_return folly::makeUnexpected(FetchError{
+          fetch.requestID,
+          FetchErrorCode::DOES_NOT_EXIST,
+          "nothing cached, and the track's publisher takes no requests"
+      });
+    }
+  }
   auto emplaceResult = cache_.emplace(fetch.fullTrackName, std::make_shared<CacheTrack>());
   auto trackIt = emplaceResult.first;
   auto track = trackIt->second;
@@ -1577,6 +1612,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
   });
   auto lastObject = false;
   auto cachedNow = now();
+  const auto arrivalDeadline = std::chrono::steady_clock::now() + kArrivalWait;
   FetchRangeIterator fetchRangeIt(standalone->start, standalone->end, fetch.groupOrder, track);
   while (!token.isCancellationRequested() && (*fetchRangeIt) != fetchRangeIt.end()) {
     auto current = *fetchRangeIt;
@@ -1597,6 +1633,20 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
     // expired entries from cachedContent, avoiding a phantom flush.
     auto* cachedObject = getCachedObjectMaybe(*track, current, cachedNow);
     if (!cachedObject && !track->gaps.contains(current)) {
+      if (!upstream) {
+        // Nothing may be asked of upstream: wait a little for an object still arriving
+        // on the live track, and leave out any other miss.
+        if (track->isArriving(current) && std::chrono::steady_clock::now() < arrivalDeadline) {
+          co_await folly::coro::co_awaitTry(folly::coro::sleep(kArrivalPoll));
+          cachedNow = now();
+          fetchRangeIt.forgetGroups();
+          continue;
+        }
+        XLOG(DBG1) << "Leaving out {" << current.group << "," << current.object
+                   << "}: not cached, and the track's publisher takes no requests";
+        fetchRangeIt.skipUncached();
+        continue;
+      }
       if (!fetchStart) {
         fetchStart = current;
       }

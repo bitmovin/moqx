@@ -184,6 +184,8 @@ public:
     folly::Executor* publisherExec{nullptr}; // executor the publisher forwarder lives on
     bool isPublish;
     bool isReady; // promise fulfilled
+    // The publisher's session, if it is still up.
+    std::shared_ptr<moxygen::MoQSession> upstream;
   };
   std::optional<UpstreamView> getUpstreamView(const moxygen::FullTrackName& ftn) const;
 
@@ -193,6 +195,8 @@ public:
     std::shared_ptr<moxygen::Publisher> publisher;
     moxygen::RequestID requestID;
     bool isReady;
+    // The publisher's session, if it is still up.
+    std::shared_ptr<moxygen::MoQSession> upstream;
   };
   std::optional<FetchView> getFetchView(const moxygen::FullTrackName& ftn) const;
 

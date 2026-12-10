@@ -647,4 +647,55 @@ TEST_P(MoQRelayTest, EmptyNamespacePublishNamespaceDone) {
   removeSession(publisher);
 }
 
+// A publisher whose SETUP granted no Request IDs may not be sent REQUEST_UPDATE, so
+// nothing could resume it once paused: its PUBLISH_OK keeps it forwarding even with
+// nobody subscribed.
+TEST_P(MoQRelayTest, PublishOkKeepsForwardingAPublisherThatTakesNoRequests) {
+  relay_->setPeerAcceptsRequests([](const MoQSession&) { return false; });
+  auto publisherSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  PublishRequest pub;
+  pub.fullTrackName = kTestTrackName;
+  withSessionContext(publisherSession, [&]() {
+    auto res = subscriberInterface()->publish(std::move(pub), createMockSubscriptionHandle());
+    ASSERT_TRUE(res.hasValue());
+    getOrCreateMockState(publisherSession)->publishConsumers.push_back(res->consumer);
+    auto reply = folly::coro::blockingWait(std::move(res->reply), exec_.get());
+    ASSERT_TRUE(reply.hasValue());
+    EXPECT_TRUE(reply->forward);
+  });
+
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+// Nor is it paused when its last subscriber leaves, or told to resume when one comes.
+TEST_P(MoQRelayTest, NoRequestUpdateToAPublisherThatTakesNoRequests) {
+  relay_->setPeerAcceptsRequests([](const MoQSession&) { return false; });
+  auto pubSession = createMockSession();
+  doPublishNamespace(pubSession, kTestNamespace);
+  auto mockHandle = makePublishHandle();
+  doPublishWithHandle(pubSession, kTestTrackName, mockHandle);
+  EXPECT_CALL(*mockHandle, requestUpdateCalled(_)).Times(0);
+
+  auto subSession = createMockSession();
+  setupPublishSucceeds(subSession);
+  doSubscribeNamespaceWithForward(subSession, kTestNamespace, /*forward=*/true);
+  for (int i = 0; i < 5; i++) {
+    exec_->drive();
+  }
+  removeSession(subSession);
+  for (int i = 0; i < 5; i++) {
+    exec_->drive();
+  }
+  driveIfMultiThread();
+
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mockHandle.get()));
+  removeSession(pubSession);
+  for (int i = 0; i < 3; i++) {
+    exec_->drive();
+  }
+}
+
 } // namespace openmoq::moqx::test
