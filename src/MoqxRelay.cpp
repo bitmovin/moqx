@@ -2020,6 +2020,18 @@ Publisher::SubscribeResult attachSubscriber(
     const SubscribeRequest& subReq,
     std::shared_ptr<TrackConsumer> consumer
 ) {
+  // A session has at most one subscription to a track (draft 16 §5.1). The forwarder
+  // keeps one subscriber per session and would hand a second SUBSCRIBE the first one's
+  // subscription, whose Request ID a joining FETCH then fails to match.
+  if (fwd.getSubscriber(session.get())) {
+    XLOG(INFO) << "Refusing a second subscription to " << fwd.fullTrackName()
+               << " reqID=" << subReq.requestID;
+    return folly::makeUnexpected(SubscribeError{
+        subReq.requestID,
+        SubscribeErrorCode::DUPLICATE_SUBSCRIPTION,
+        "the session already subscribes to this track"
+    });
+  }
   auto subscriber = fwd.addSubscriber(std::move(session), subReq, std::move(consumer));
   if (!subscriber) {
     XLOG(ERR) << "addSubscriber returned null (draining?) for " << fwd.fullTrackName()

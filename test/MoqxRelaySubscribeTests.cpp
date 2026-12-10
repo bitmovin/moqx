@@ -1581,4 +1581,41 @@ TEST_P(MoQRelayTest, ParkedSubscribeWaitsOutASlotReclaimedWhileItWasWaking) {
   drainExecs(4);
 }
 
+// A session has at most one subscription to a track (draft 16 §5.1). A second
+// SUBSCRIBE is refused with DUPLICATE_SUBSCRIPTION instead of being handed the first
+// subscription, whose Request ID and Largest it would otherwise report.
+TEST_P(MoQRelayTest, SecondSubscribeToATrackIsADuplicate) {
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  doPublish(publisherSession, kTestTrackName);
+
+  auto first = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(0)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return first.ready(); }));
+  auto handle = first.handle();
+  ASSERT_NE(handle, nullptr);
+  getOrCreateMockState(subSession)->subscribeHandles.push_back(handle);
+
+  auto second = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(2)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return second.ready(); }));
+  ASSERT_TRUE(second.result->hasValue());
+  ASSERT_TRUE(second.result->value().hasError());
+  EXPECT_EQ(second.result->value().error().errorCode, SubscribeErrorCode::DUPLICATE_SUBSCRIPTION);
+  EXPECT_EQ(second.result->value().error().requestID, RequestID(2));
+
+  removeSession(subSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
 } // namespace openmoq::moqx::test
