@@ -3689,7 +3689,7 @@ CO_TEST_F(MoqxCacheTest, TestFetchNewTrackWithFullCacheEvicts) {
 // beginObject() was called with a null initialPayload. The cache entry is
 // created with payload=nullptr and complete=false. When objectPayload() is
 // subsequently called, it unconditionally does:
-//   object->payload->appendToChain(payload->clone());
+//   object->payload->appendChain(payload->clone());
 // which dereferences the null payload pointer, causing a SEGV.
 // The FetchWriteback version of objectPayload() correctly handles this case
 // by checking for null and assigning instead of appending.
