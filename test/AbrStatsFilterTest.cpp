@@ -248,6 +248,43 @@ TEST_F(AbrStatsFilterTest, SubgroupObjectsAreStamped) {
   EXPECT_EQ(stamped(seen).size(), AbrStatsFilter::kFields);
 }
 
+// A publisher may open a subgroup without extensions, and a subgroup opened that way
+// refuses objects that carry any, so the stamped subgroup goes out with them.
+TEST_F(AbrStatsFilterTest, StampedSubgroupsOpenWithExtensions) {
+  auto filter = make(enabled());
+  BeginSubgroupOptions seen;
+  EXPECT_CALL(*downstream_, beginSubgroup(3, 0, _, _))
+      .WillOnce(Invoke([&](uint64_t, uint64_t, Priority, BeginSubgroupOptions options) {
+        seen = options;
+        return folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(
+            std::make_shared<NiceMock<MockSubgroupConsumer>>()
+        ));
+      }));
+  BeginSubgroupOptions withoutExtensions;
+  withoutExtensions.includeExtensions = false;
+  ASSERT_TRUE(filter->beginSubgroup(3, 0, 128, withoutExtensions).hasValue());
+  EXPECT_TRUE(seen.includeExtensions);
+}
+
+// Stripping only removes extensions, so the subgroup keeps the publisher's choice.
+TEST_F(AbrStatsFilterTest, StripOnlySubgroupsKeepThePublishersChoice) {
+  config::AbrStatsHeaderConfig off;
+  off.extensionBase = kBase;
+  auto filter = wrapWithAbrStats(off, nullptr, downstream_);
+  BeginSubgroupOptions seen;
+  EXPECT_CALL(*downstream_, beginSubgroup(3, 0, _, _))
+      .WillOnce(Invoke([&](uint64_t, uint64_t, Priority, BeginSubgroupOptions options) {
+        seen = options;
+        return folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(
+            std::make_shared<NiceMock<MockSubgroupConsumer>>()
+        ));
+      }));
+  BeginSubgroupOptions withoutExtensions;
+  withoutExtensions.includeExtensions = false;
+  ASSERT_TRUE(filter->beginSubgroup(3, 0, 128, withoutExtensions).hasValue());
+  EXPECT_FALSE(seen.includeExtensions);
+}
+
 // A relay behind this one may have stamped the same types; the viewer gets
 // this hop's figures, once each, and anything else on the object survives.
 TEST_F(AbrStatsFilterTest, ReplacesStatsAnUpstreamHopLeft) {

@@ -112,6 +112,11 @@ AbrStatsFilter::beginSubgroup(
     moxygen::Priority priority,
     moxygen::BeginSubgroupOptions options
 ) {
+  // A publisher may open a subgroup without extensions. The stamp adds some, and a
+  // subgroup opened without them refuses an object that carries any.
+  if (cfg_.enabled) {
+    options.includeExtensions = true;
+  }
   auto res = downstream_->beginSubgroup(groupID, subgroupID, priority, options);
   if (res.hasError()) {
     return res;
