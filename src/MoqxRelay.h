@@ -649,7 +649,7 @@ private:
   // Must be scheduled on the publisher exec; looks the forwarder up in tlForwarders_ by FTN.
   // nullopt means no active sub, defer upstream.
   folly::coro::Task<std::optional<moxygen::TrackStatusOk>>
-  readPublisherForwarderStatus(bool hasHandle, moxygen::TrackStatus req);
+  readPublisherForwarderStatus(bool hasHandle, bool needsForwarding, moxygen::TrackStatus req);
   folly::coro::Task<void> onUpstreamConnectImpl(std::shared_ptr<moxygen::MoQSession> session);
 
   // Synchronous result of publishWithSession: the consumer the publisher writes
@@ -733,6 +733,21 @@ private:
   // False only for a session whose peer granted no Request IDs; no session asks nothing.
   bool acceptsRequests(const std::shared_ptr<moxygen::MoQSession>& session) const {
     return !session || peerAcceptsRequests_(*session);
+  }
+  // The refusal for a SUBSCRIBE with no publisher to subscribe upstream to: none at all, or
+  // one that may not be sent the SUBSCRIBE.
+  moxygen::SubscribeError noUpstreamSubscribeError(
+      moxygen::RequestID requestID,
+      const std::shared_ptr<moxygen::MoQSession>& upstreamSession
+  ) const {
+    if (upstreamSession && !acceptsRequests(upstreamSession)) {
+      return {
+          requestID,
+          moxygen::SubscribeErrorCode::NOT_SUPPORTED,
+          "the namespace's publisher takes no requests"
+      };
+    }
+    return {requestID, moxygen::SubscribeErrorCode::DOES_NOT_EXIST, "no such namespace or track"};
   }
   std::chrono::milliseconds activityThreshold_{kDefaultActivityThreshold};
 };

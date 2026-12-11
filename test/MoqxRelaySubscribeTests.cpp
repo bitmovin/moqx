@@ -1759,4 +1759,29 @@ TEST_P(MoQRelayTest, SecondSubscribeToATrackIsADuplicate) {
   driveIfMultiThread();
 }
 
+// A track that only a publisher with no Request ID grant announces (by namespace, without
+// PUBLISH) could only be served by an upstream SUBSCRIBE it may not be sent: refused at once.
+TEST_P(MoQRelayTest, SubscribeOnlyAPublisherThatTakesNoRequestsCouldServeIsRefused) {
+  relay_->setPeerAcceptsRequests([](const MoQSession&) { return false; });
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  EXPECT_CALL(*publisherSession, subscribe(_, _)).Times(0);
+
+  auto sub = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(0)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
+  ASSERT_TRUE(sub.result->hasValue());
+  ASSERT_TRUE(sub.result->value().hasError());
+  EXPECT_EQ(sub.result->value().error().errorCode, SubscribeErrorCode::NOT_SUPPORTED);
+
+  removeSession(subSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
 } // namespace openmoq::moqx::test

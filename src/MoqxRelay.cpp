@@ -2324,7 +2324,8 @@ MoqxRelay::joinOrPrepareUpstreamSubscription(SubscribeRequest subReq) {
       [this, &ftn, &upstreamSession](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
         upstreamSession = namespaceTree_.findPublisherSession(ftn.trackNamespace);
-        if (!upstreamSession) {
+        // A publisher that granted no Request IDs cannot be sent the upstream SUBSCRIBE.
+        if (!upstreamSession || !acceptsRequests(upstreamSession)) {
           return std::nullopt;
         }
         return makeForwarderRef(f, upstreamSession->getExecutor());
@@ -2334,11 +2335,7 @@ MoqxRelay::joinOrPrepareUpstreamSubscription(SubscribeRequest subReq) {
   if (std::get_if<SubscriptionRegistry::NoPublisher>(&firstOrSubsequent)) {
     co_return StatefulSubscribeResult{
         nullptr,
-        folly::makeUnexpected(SubscribeError{
-            subReq.requestID,
-            SubscribeErrorCode::DOES_NOT_EXIST,
-            "no such namespace or track"
-        }),
+        folly::makeUnexpected(noUpstreamSubscribeError(subReq.requestID, upstreamSession)),
         std::nullopt
     };
   }
@@ -2625,7 +2622,8 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
       [this, &ftn, &upstreamSession](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
         upstreamSession = namespaceTree_.findPublisherSession(ftn.trackNamespace);
-        if (!upstreamSession) {
+        // A publisher that granted no Request IDs cannot be sent the upstream SUBSCRIBE.
+        if (!upstreamSession || !acceptsRequests(upstreamSession)) {
           return std::nullopt;
         }
         return makeForwarderRef(f, upstreamSession->getExecutor());
@@ -2633,9 +2631,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
   );
 
   if (std::get_if<SubscriptionRegistry::NoPublisher>(&firstOrSubsequent)) {
-    co_return folly::makeUnexpected(SubscribeError(
-        {subReq.requestID, SubscribeErrorCode::DOES_NOT_EXIST, "no such namespace or track"}
-    ));
+    co_return folly::makeUnexpected(noUpstreamSubscribeError(subReq.requestID, upstreamSession));
   }
 
   if (auto* first = std::get_if<SubscriptionRegistry::FirstSubscriber>(&firstOrSubsequent)) {
@@ -2872,10 +2868,10 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
 }
 
 folly::coro::Task<std::optional<TrackStatusOk>>
-MoqxRelay::readPublisherForwarderStatus(bool hasHandle, TrackStatus req) {
+MoqxRelay::readPublisherForwarderStatus(bool hasHandle, bool needsForwarding, TrackStatus req) {
   auto* localReg = tlForwarders_.get();
   auto forwarder = localReg ? localReg->getIfReady(req.fullTrackName) : nullptr;
-  if (!forwarder || forwarder->numForwardingSubscribers() == 0) {
+  if (!forwarder || (needsForwarding && forwarder->numForwardingSubscribers() == 0)) {
     co_return std::nullopt;
   }
   co_return buildTrackStatusOk(*forwarder, hasHandle, req);
@@ -2898,6 +2894,9 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(Track
   }
 
   auto upstreamView = registry_.getUpstreamView(trackStatus.fullTrackName);
+  // A publisher that takes no requests is never paused, so its forwarder is current with or
+  // without anyone forwarding, and the relay may not ask it anyway.
+  const bool needsForwarding = !upstreamView || acceptsRequests(upstreamView->upstream);
   // Active subscription: answer from the publisher forwarder's state instead of going upstream.
   std::optional<TrackStatusOk> trackStatusOk;
   if (mode() == Mode::LocalForwarder) {
@@ -2905,13 +2904,13 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(Track
     if (upstreamView && upstreamView->publisherExec) {
       trackStatusOk = co_await folly::coro::co_withExecutor(
           folly::getKeepAliveToken(upstreamView->publisherExec),
-          readPublisherForwarderStatus((bool)upstreamView->handle, trackStatus)
+          readPublisherForwarderStatus((bool)upstreamView->handle, needsForwarding, trackStatus)
       );
     }
   } else if (upstreamView) {
     // Non-LF: relayExec_ (or the single thread) owns the sole forwarder; read it inline.
     auto forwarder = upstreamView->forwarder.getIfOwned();
-    if (forwarder && forwarder->numForwardingSubscribers() > 0) {
+    if (forwarder && (!needsForwarding || forwarder->numForwardingSubscribers() > 0)) {
       trackStatusOk = buildTrackStatusOk(*forwarder, (bool)upstreamView->handle, trackStatus);
     }
   }
@@ -2924,14 +2923,28 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(Track
   {
     // No active subscription — try registry publisher first, then namespace tree
     std::shared_ptr<Publisher> upstreamPublisher;
+    bool upstreamAcceptsRequests = true;
     if (upstreamView) {
       upstreamPublisher = upstreamView->publisher;
+      upstreamAcceptsRequests = acceptsRequests(upstreamView->upstream);
     } else {
-      upstreamPublisher = findUpstreamPublisher(trackStatus.fullTrackName.trackNamespace);
-      if (!upstreamPublisher && upstream_) {
+      const auto& ns = trackStatus.fullTrackName.trackNamespace;
+      auto publisherSession = namespaceTree_.findPublisherSession(ns);
+      if (!publisherSession && upstream_) {
         co_await upstream_->waitForConnected(kUpstreamConnectWaitTimeout);
-        upstreamPublisher = findUpstreamPublisher(trackStatus.fullTrackName.trackNamespace);
+        publisherSession = namespaceTree_.findPublisherSession(ns);
       }
+      if (publisherSession) {
+        upstreamAcceptsRequests = acceptsRequests(publisherSession);
+        upstreamPublisher = maybeWrapPublisher(relayExec_, std::move(publisherSession));
+      }
+    }
+    if (upstreamPublisher && !upstreamAcceptsRequests) {
+      co_return folly::makeUnexpected(TrackStatusError{
+          trackStatus.requestID,
+          TrackStatusErrorCode::NOT_SUPPORTED,
+          "the track's publisher takes no requests"
+      });
     }
     if (!upstreamPublisher) {
       XLOG(DBG1) << "No upstream for track: " << trackStatus.fullTrackName;
