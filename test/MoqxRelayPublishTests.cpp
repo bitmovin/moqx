@@ -752,4 +752,62 @@ TEST_P(MoQRelayTest, ANewPublicationStartsFromACleanCache) {
   drainExecs();
 }
 
+// A publisher that reconnects and continues its numbering says so with its PUBLISH's
+// Largest. The groups cached before the reconnect stay, and a FETCH still gets them.
+TEST_P(MoQRelayTest, AContinuingPublicationKeepsTheCache) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto first = createMockSession();
+  doPublishNamespace(first, kTestNamespace);
+  auto consumer = doPublish(first, kTestTrackName);
+  ASSERT_NE(consumer, nullptr);
+  auto sg = consumer->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(sg.hasValue());
+  EXPECT_TRUE(sg.value()->object(0, folly::IOBuf::copyBuffer("first"), {}, true).hasValue());
+  drainExecs();
+  removeSession(first);
+  drainExecs();
+
+  auto second = createMockSession();
+  doPublishNamespace(second, kTestNamespace);
+  withSessionContext(second, [&]() {
+    PublishRequest pub;
+    pub.fullTrackName = kTestTrackName;
+    pub.largest = AbsoluteLocation{0, 0};
+    auto res = subscriberInterface()->publish(std::move(pub), createMockSubscriptionHandle());
+    ASSERT_TRUE(res.hasValue());
+    getOrCreateMockState(second)->publishConsumers.push_back(res->consumer);
+    co_withExecutor(static_cast<folly::DrivableExecutor*>(exec_.get()), std::move(res->reply))
+        .start();
+  });
+  drainExecs();
+  EXPECT_CALL(*second, fetch(_, _)).Times(0);
+
+  std::string served;
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  ON_CALL(*fetchConsumer, object(0, 0, 0, _, _, _, _))
+      .WillByDefault(
+          [&served](uint64_t, uint64_t, uint64_t, Payload payload, Extensions, bool, bool) {
+            served = payload ? payload->toString() : "";
+            return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
+          }
+      );
+  ON_CALL(*fetchConsumer, endOfFetch())
+      .WillByDefault(Return(folly::Expected<folly::Unit, MoQPublishError>(folly::unit)));
+  auto fetchSession = createMockSession();
+  withSessionContext(fetchSession, [&]() {
+    Fetch fetch(RequestID(0), kTestTrackName, AbsoluteLocation{0, 0}, AbsoluteLocation{0, 1});
+    auto res = folly::coro::blockingWait(
+        publisherInterface()->fetch(std::move(fetch), fetchConsumer),
+        exec_.get()
+    );
+    EXPECT_TRUE(res.hasValue());
+  });
+  drainExecs();
+  EXPECT_EQ(served, "first");
+
+  removeSession(fetchSession);
+  removeSession(second);
+  drainExecs();
+}
+
 } // namespace openmoq::moqx::test

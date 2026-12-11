@@ -94,6 +94,12 @@ public:
 
   bool hasTrack(const moxygen::FullTrackName& ftn) const { return cache_.contains(ftn); }
 
+  // The newest location cached for the track, if any.
+  std::optional<moxygen::AbsoluteLocation> largest(const moxygen::FullTrackName& ftn) const {
+    auto it = cache_.find(ftn);
+    return it == cache_.end() ? std::nullopt : it->second->largestGroupAndObject;
+  }
+
   size_t size() const { return cache_.size(); }
 
   // Helper for testing - checks if object is cached

@@ -840,10 +840,13 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithSession(
     chainForwarder = publisherRef.getIfOwned();
   }
 
-  // A new publication starts from a clean cache. A publisher that starts again numbers
-  // its groups from 0, and objects cached from the earlier one at the same Locations would
-  // collide with its own (Payload mismatch) or be served in their place.
-  if (cache_ && cache_->purge(pub.fullTrackName) > 0) {
+  // A publisher that starts again numbers its groups from 0, and objects cached from the
+  // earlier publication at the same Locations would collide with its own (Payload mismatch)
+  // or be served in their place. Unless the new PUBLISH's Largest shows it continuing where
+  // the cache left off, it starts from a clean cache.
+  if (auto cached = cache_ ? cache_->largest(pub.fullTrackName) : std::nullopt;
+      cached && (!pub.largest || *pub.largest < *cached)) {
+    cache_->purge(pub.fullTrackName);
     XLOG(DBG1) << "Dropped the cached copy of " << pub.fullTrackName
                << " left by an earlier publication";
   }
