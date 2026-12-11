@@ -13,6 +13,7 @@
 #include <folly/coro/Collect.h>
 #include <folly/coro/GtestHelpers.h>
 #include <folly/coro/Invoke.h>
+#include <folly/coro/Sleep.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/logging/xlog.h>
@@ -1370,6 +1371,66 @@ CO_TEST_F(MoqxCacheTest, TestUpstreamFetchedObjectChunksCachedInOrder) {
   res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), trackingConsumer_, upstream_);
   EXPECT_TRUE(res.hasValue());
   co_await folly::coro::co_reschedule_on_current_executor;
+}
+
+// A publisher that granted no Request IDs may not be asked to fill a miss, so the
+// response leaves it out: a publisher whose IDs skip 1 still gets its other objects
+// served. upstream_ is a StrictMock, so any upstream FETCH fails the test.
+CO_TEST_F(MoqxCacheTest, TestFetchWithoutUpstreamRequestsLeavesOutAMiss) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto subgroupConsumer = writeback->beginSubgroup(0, 0, 0).value();
+  for (uint64_t id : {0, 2, 3}) {
+    EXPECT_FALSE(subgroupConsumer->object(id, folly::IOBuf::copyBuffer("x")).hasError());
+  }
+
+  EXPECT_CALL(*consumer_, object(0, 0, 0, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, object(0, 0, 2, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, object(0, 0, 3, _, _, _, _)).WillOnce(Return(folly::unit));
+  auto res = co_await cache_.fetch(
+      getFetch({0, 0}, {0, 4}),
+      trackingConsumer_,
+      upstream_,
+      /*upstreamAcceptsRequests=*/false
+  );
+  EXPECT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
+}
+
+// An object still arriving on the live track is waited for rather than left out:
+// it is usually the newest one, which a joining FETCH ends at.
+CO_TEST_F(MoqxCacheTest, TestFetchWithoutUpstreamRequestsWaitsForAnArrivingObject) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto subgroupConsumer = writeback->beginSubgroup(0, 0, 0).value();
+  EXPECT_FALSE(subgroupConsumer->object(0, folly::IOBuf::copyBuffer("x")).hasError());
+  EXPECT_FALSE(subgroupConsumer->beginObject(1, 6, folly::IOBuf::copyBuffer("aaa")).hasError());
+
+  EXPECT_CALL(*consumer_, object(0, 0, 0, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, object(0, 0, 1, HasPayload("aaabbb"), _, _, _))
+      .WillOnce(Return(folly::unit));
+  auto res = co_await cache_.fetch(
+      getFetch({0, 0}, {0, 2}),
+      trackingConsumer_,
+      upstream_,
+      /*upstreamAcceptsRequests=*/false
+  );
+  EXPECT_TRUE(res.hasValue());
+  co_await folly::coro::sleep(std::chrono::milliseconds(50));
+  EXPECT_FALSE(subgroupConsumer->objectPayload(folly::IOBuf::copyBuffer("bbb"), false).hasError());
+  co_await folly::coro::sleep(std::chrono::milliseconds(50));
+}
+
+// With nothing cached there is nothing to serve, and nobody else to ask.
+CO_TEST_F(MoqxCacheTest, TestFetchWithoutUpstreamRequestsRefusesAnUncachedTrack) {
+  auto res = co_await cache_.fetch(
+      getFetch({0, 0}, {0, 4}),
+      trackingConsumer_,
+      upstream_,
+      /*upstreamAcceptsRequests=*/false
+  );
+  EXPECT_TRUE(res.hasError());
+  if (res.hasError()) {
+    EXPECT_EQ(res.error().errorCode, FetchErrorCode::DOES_NOT_EXIST);
+  }
 }
 
 CO_TEST_F(MoqxCacheTest, TestUpstreamFetchUsingBeginObjectAndObjectPayload) {

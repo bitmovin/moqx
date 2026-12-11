@@ -17,14 +17,17 @@
 #include "relay/InitialTrackState.h"
 #include "relay/LocalForwarderCallback.h"
 #include "relay/NullConsumers.h"
+#include "relay/PublishDoneWireFilter.h"
 #include "relay/PublisherCrossExecFilter.h"
 #include "relay/SubscriberCrossExecFilter.h"
 #include "relay/TrackEventCallback.h"
 #include "relay/TrackStatsFilter.h"
 #include "relay/WeakRelayForwarderCallback.h"
 #include <folly/Random.h>
+#include <folly/ScopeGuard.h>
 #include <folly/container/F14Set.h>
 #include <folly/coro/Collect.h>
+#include <folly/coro/DetachOnCancel.h>
 #include <moxygen/MoQFilters.h>
 #include <moxygen/MoQTrackProperties.h>
 
@@ -213,12 +216,41 @@ public:
   folly::coro::Task<FetchResult>
   fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override {
     auto session = moxygen::MoQSession::getRequestSession();
+    if (auto setup = relay_->subscribeInProgress(fetch, *session)) {
+      return fetchAfterSubscribe(
+          std::move(*setup),
+          std::move(fetch),
+          std::move(session),
+          std::move(consumer)
+      );
+    }
     auto resolved = relay_->fetchOnSubscriberExec(std::move(fetch), session);
     // Joining resolved/deferred on subscriberExec; base filter wraps + hops to relayExec_.
     return PublisherCrossExecFilter::fetch(std::move(resolved), std::move(consumer));
   }
 
 private:
+  // A joining FETCH pipelined behind its SUBSCRIBE resolves once that subscription is set
+  // up, back on this thread.
+  folly::coro::Task<FetchResult> fetchAfterSubscribe(
+      folly::SemiFuture<folly::Unit> setup,
+      moxygen::Fetch fetch,
+      std::shared_ptr<moxygen::MoQSession> session,
+      std::shared_ptr<moxygen::FetchConsumer> consumer
+  ) {
+    // The setup itself cannot be cancelled: a cancelled FETCH stops waiting and leaves it.
+    auto waited = co_await folly::coro::co_awaitTry(folly::coro::detachOnCancel(std::move(setup)));
+    if (waited.hasException<folly::OperationCancelled>()) {
+      co_return folly::makeUnexpected(moxygen::FetchError{
+          fetch.requestID,
+          moxygen::FetchErrorCode::CANCELLED,
+          "cancelled while its subscribe was set up"
+      });
+    }
+    auto resolved = relay_->fetchOnSubscriberExec(std::move(fetch), session);
+    co_return co_await PublisherCrossExecFilter::fetch(std::move(resolved), std::move(consumer));
+  }
+
   std::shared_ptr<MoqxRelay> relay_;
 };
 
@@ -732,7 +764,9 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
       }
   );
 
-  auto consumer = std::static_pointer_cast<TrackConsumer>(std::move(localPubFwd));
+  auto consumer = std::static_pointer_cast<TrackConsumer>(
+      std::make_shared<PublishDoneWireFilter>(std::move(localPubFwd))
+  );
   return PublishConsumerAndReplyTask{std::move(consumer), std::move(reply)};
 }
 
@@ -796,7 +830,7 @@ MoqxRelay::publish(PublishRequest pub, std::shared_ptr<Publisher::SubscriptionHa
     return folly::makeUnexpected(setup.error());
   }
   return PublishConsumerAndReplyTask{
-      std::move(setup.value().consumer),
+      std::make_shared<PublishDoneWireFilter>(std::move(setup.value().consumer)),
       folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
           folly::Expected<PublishOk, PublishError>(std::move(setup.value().publishOk))
       )
@@ -813,6 +847,17 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithSession(
   if (mode() != Mode::LocalForwarder) {
     // Strong ref to forwarder is allowed in non-LF modes
     chainForwarder = publisherRef.getIfOwned();
+  }
+
+  // A publisher that starts again numbers its groups from 0, and objects cached from the
+  // earlier publication at the same Locations would collide with its own (Payload mismatch)
+  // or be served in their place. Unless the new PUBLISH's Largest shows it continuing where
+  // the cache left off, it starts from a clean cache.
+  if (auto cached = cache_ ? cache_->largest(pub.fullTrackName) : std::nullopt;
+      cached && (!pub.largest || *pub.largest < *cached)) {
+    cache_->purge(pub.fullTrackName);
+    XLOG(DBG1) << "Dropped the cached copy of " << pub.fullTrackName
+               << " left by an earlier publication";
   }
 
   // Handle duplicate publisher at relay level before registering in the tree.
@@ -937,7 +982,8 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithSession(
   // Forward if there are direct subscribers OR TRACK_FILTER subscribers
   // (PropertyRanking needs objects to evaluate property values for ranking).
   // When subscribers join later via subscribeNamespace, forwardChanged() sends REQUEST_UPDATE.
-  bool shouldForward = (nSubscribers > 0) || hasTrackFilterSub;
+  // A publisher that takes no requests could never be resumed, so it is never paused.
+  bool shouldForward = (nSubscribers > 0) || hasTrackFilterSub || !acceptsRequests(session);
 
   return PublishSetup{
       publishEntry.consumer,
@@ -2019,6 +2065,18 @@ Publisher::SubscribeResult attachSubscriber(
     const SubscribeRequest& subReq,
     std::shared_ptr<TrackConsumer> consumer
 ) {
+  // A session has at most one subscription to a track (draft 16 §5.1). The forwarder
+  // keeps one subscriber per session and would hand a second SUBSCRIBE the first one's
+  // subscription, whose Request ID a joining FETCH then fails to match.
+  if (fwd.getSubscriber(session.get())) {
+    XLOG(INFO) << "Refusing a second subscription to " << fwd.fullTrackName()
+               << " reqID=" << subReq.requestID;
+    return folly::makeUnexpected(SubscribeError{
+        subReq.requestID,
+        SubscribeErrorCode::DUPLICATE_SUBSCRIPTION,
+        "the session already subscribes to this track"
+    });
+  }
   auto subscriber = fwd.addSubscriber(std::move(session), subReq, std::move(consumer));
   if (!subscriber) {
     XLOG(ERR) << "addSubscriber returned null (draining?) for " << fwd.fullTrackName()
@@ -2044,8 +2102,10 @@ MoqxRelay::subscribeUpstreamAndApplyOk(
     RequestID clientRequestID
 ) {
   auto params = upstreamSubReq.params; // copy before upstreamSubReq is moved
-  auto subRes =
-      co_await upstream->subscribe(std::move(upstreamSubReq), std::move(upstreamConsumer));
+  auto subRes = co_await upstream->subscribe(
+      std::move(upstreamSubReq),
+      std::make_shared<PublishDoneWireFilter>(std::move(upstreamConsumer))
+  );
   if (subRes.hasError()) {
     co_return folly::makeUnexpected(SubscribeError{
         clientRequestID,
@@ -2276,7 +2336,8 @@ MoqxRelay::joinOrPrepareUpstreamSubscription(SubscribeRequest subReq) {
       [this, &ftn, &upstreamSession](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
         upstreamSession = namespaceTree_.findPublisherSession(ftn.trackNamespace);
-        if (!upstreamSession) {
+        // A publisher that granted no Request IDs cannot be sent the upstream SUBSCRIBE.
+        if (!upstreamSession || !acceptsRequests(upstreamSession)) {
           return std::nullopt;
         }
         return makeForwarderRef(f, upstreamSession->getExecutor());
@@ -2286,11 +2347,7 @@ MoqxRelay::joinOrPrepareUpstreamSubscription(SubscribeRequest subReq) {
   if (std::get_if<SubscriptionRegistry::NoPublisher>(&firstOrSubsequent)) {
     co_return StatefulSubscribeResult{
         nullptr,
-        folly::makeUnexpected(SubscribeError{
-            subReq.requestID,
-            SubscribeErrorCode::DOES_NOT_EXIST,
-            "no such namespace or track"
-        }),
+        folly::makeUnexpected(noUpstreamSubscribeError(subReq.requestID, upstreamSession)),
         std::nullopt
     };
   }
@@ -2362,6 +2419,17 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     folly::Executor* subscriberExec
 ) {
   const auto& ftn = subReq.fullTrackName;
+
+  // A joining FETCH pipelined behind this SUBSCRIBE waits for its setup (subscribeInProgress).
+  auto setupDone = std::make_shared<folly::SharedPromise<folly::Unit>>();
+  {
+    auto& inProgress = *tlSubscribesInProgress_;
+    std::erase_if(inProgress, [](const auto& entry) { return entry.second->isFulfilled(); });
+    inProgress.emplace(SubscribeKey{session.get(), subReq.requestID.value}, setupDone);
+  }
+  SCOPE_EXIT {
+    setupDone->setValue();
+  };
 
   // Join before the relay hop: serializes same-iothread races.
   auto* localReg = &localRegistry();
@@ -2566,7 +2634,8 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
       [this, &ftn, &upstreamSession](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
         upstreamSession = namespaceTree_.findPublisherSession(ftn.trackNamespace);
-        if (!upstreamSession) {
+        // A publisher that granted no Request IDs cannot be sent the upstream SUBSCRIBE.
+        if (!upstreamSession || !acceptsRequests(upstreamSession)) {
           return std::nullopt;
         }
         return makeForwarderRef(f, upstreamSession->getExecutor());
@@ -2574,9 +2643,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
   );
 
   if (std::get_if<SubscriptionRegistry::NoPublisher>(&firstOrSubsequent)) {
-    co_return folly::makeUnexpected(SubscribeError(
-        {subReq.requestID, SubscribeErrorCode::DOES_NOT_EXIST, "no such namespace or track"}
-    ));
+    co_return folly::makeUnexpected(noUpstreamSubscribeError(subReq.requestID, upstreamSession));
   }
 
   if (auto* first = std::get_if<SubscriptionRegistry::FirstSubscriber>(&firstOrSubsequent)) {
@@ -2683,6 +2750,26 @@ MoqxRelay::trackStatusOnSubscriberExec(const TrackStatus& req) {
   return Publisher::TrackStatusResult(buildTrackStatusOk(*localFwd, /*hasHandle=*/true, req));
 }
 
+std::optional<folly::SemiFuture<folly::Unit>>
+MoqxRelay::subscribeInProgress(Fetch& fetch, const MoQSession& session) {
+  auto [standalone, joining] = fetchType(fetch);
+  if (!joining || !joining->joiningRequestID) {
+    return std::nullopt;
+  }
+  auto& inProgress = *tlSubscribesInProgress_;
+  auto it = inProgress.find(SubscribeKey{&session, joining->joiningRequestID->value});
+  if (it == inProgress.end()) {
+    return std::nullopt;
+  }
+  if (it->second->isFulfilled()) {
+    inProgress.erase(it);
+    return std::nullopt;
+  }
+  XLOG(DBG1) << "Joining fetch waits for its subscribe to " << fetch.fullTrackName
+             << " reqID=" << joining->joiningRequestID->value;
+  return it->second->getSemiFuture();
+}
+
 Fetch MoqxRelay::fetchOnSubscriberExec(Fetch fetch, const std::shared_ptr<MoQSession>& session) {
   auto [standalone, joining] = fetchType(fetch);
   if (!joining) {
@@ -2745,13 +2832,19 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
   // namespace-level publisher, matching subscribeImpl's resolution order.
   auto fetchView = registry_.getFetchView(fetch.fullTrackName);
   std::shared_ptr<Publisher> upstreamPublisher;
+  bool upstreamAcceptsRequests = true;
   if (fetchView) {
     upstreamPublisher = fetchView->publisher;
+    upstreamAcceptsRequests = acceptsRequests(fetchView->upstream);
   } else {
-    upstreamPublisher = findUpstreamPublisher(fetch.fullTrackName.trackNamespace);
-    if (!upstreamPublisher && upstream_) {
+    auto publisherSession = namespaceTree_.findPublisherSession(fetch.fullTrackName.trackNamespace);
+    if (!publisherSession && upstream_) {
       co_await upstream_->waitForConnected(kUpstreamConnectWaitTimeout);
-      upstreamPublisher = findUpstreamPublisher(fetch.fullTrackName.trackNamespace);
+      publisherSession = namespaceTree_.findPublisherSession(fetch.fullTrackName.trackNamespace);
+    }
+    if (publisherSession) {
+      upstreamAcceptsRequests = acceptsRequests(publisherSession);
+      upstreamPublisher = maybeWrapPublisher(relayExec_, std::move(publisherSession));
     }
   }
   if (!upstreamPublisher) {
@@ -2760,6 +2853,13 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
     );
   }
   fetch.priority = kDefaultUpstreamPriority;
+
+  if (!upstreamAcceptsRequests && (!cache_ || joining)) {
+    // Only the publisher could answer this one, and it may not be asked.
+    co_return folly::makeUnexpected(FetchError(
+        {fetch.requestID, FetchErrorCode::NOT_SUPPORTED, "the track's publisher takes no requests"}
+    ));
+  }
 
   if (!cache_ || joining) {
     // We can't use the cache on an unresolved joining fetch - we don't know
@@ -2771,15 +2871,19 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
     }
     co_return co_await upstreamPublisher->fetch(std::move(fetch), std::move(consumer));
   }
-  co_return co_await cache_
-      ->fetch(std::move(fetch), std::move(consumer), std::move(upstreamPublisher));
+  co_return co_await cache_->fetch(
+      std::move(fetch),
+      std::move(consumer),
+      std::move(upstreamPublisher),
+      upstreamAcceptsRequests
+  );
 }
 
 folly::coro::Task<std::optional<TrackStatusOk>>
-MoqxRelay::readPublisherForwarderStatus(bool hasHandle, TrackStatus req) {
+MoqxRelay::readPublisherForwarderStatus(bool hasHandle, bool needsForwarding, TrackStatus req) {
   auto* localReg = tlForwarders_.get();
   auto forwarder = localReg ? localReg->getIfReady(req.fullTrackName) : nullptr;
-  if (!forwarder || forwarder->numForwardingSubscribers() == 0) {
+  if (!forwarder || (needsForwarding && forwarder->numForwardingSubscribers() == 0)) {
     co_return std::nullopt;
   }
   co_return buildTrackStatusOk(*forwarder, hasHandle, req);
@@ -2802,6 +2906,9 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(Track
   }
 
   auto upstreamView = registry_.getUpstreamView(trackStatus.fullTrackName);
+  // A publisher that takes no requests is never paused, so its forwarder is current with or
+  // without anyone forwarding, and the relay may not ask it anyway.
+  const bool needsForwarding = !upstreamView || acceptsRequests(upstreamView->upstream);
   // Active subscription: answer from the publisher forwarder's state instead of going upstream.
   std::optional<TrackStatusOk> trackStatusOk;
   if (mode() == Mode::LocalForwarder) {
@@ -2809,13 +2916,13 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(Track
     if (upstreamView && upstreamView->publisherExec) {
       trackStatusOk = co_await folly::coro::co_withExecutor(
           folly::getKeepAliveToken(upstreamView->publisherExec),
-          readPublisherForwarderStatus((bool)upstreamView->handle, trackStatus)
+          readPublisherForwarderStatus((bool)upstreamView->handle, needsForwarding, trackStatus)
       );
     }
   } else if (upstreamView) {
     // Non-LF: relayExec_ (or the single thread) owns the sole forwarder; read it inline.
     auto forwarder = upstreamView->forwarder.getIfOwned();
-    if (forwarder && forwarder->numForwardingSubscribers() > 0) {
+    if (forwarder && (!needsForwarding || forwarder->numForwardingSubscribers() > 0)) {
       trackStatusOk = buildTrackStatusOk(*forwarder, (bool)upstreamView->handle, trackStatus);
     }
   }
@@ -2828,14 +2935,28 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(Track
   {
     // No active subscription — try registry publisher first, then namespace tree
     std::shared_ptr<Publisher> upstreamPublisher;
+    bool upstreamAcceptsRequests = true;
     if (upstreamView) {
       upstreamPublisher = upstreamView->publisher;
+      upstreamAcceptsRequests = acceptsRequests(upstreamView->upstream);
     } else {
-      upstreamPublisher = findUpstreamPublisher(trackStatus.fullTrackName.trackNamespace);
-      if (!upstreamPublisher && upstream_) {
+      const auto& ns = trackStatus.fullTrackName.trackNamespace;
+      auto publisherSession = namespaceTree_.findPublisherSession(ns);
+      if (!publisherSession && upstream_) {
         co_await upstream_->waitForConnected(kUpstreamConnectWaitTimeout);
-        upstreamPublisher = findUpstreamPublisher(trackStatus.fullTrackName.trackNamespace);
+        publisherSession = namespaceTree_.findPublisherSession(ns);
       }
+      if (publisherSession) {
+        upstreamAcceptsRequests = acceptsRequests(publisherSession);
+        upstreamPublisher = maybeWrapPublisher(relayExec_, std::move(publisherSession));
+      }
+    }
+    if (upstreamPublisher && !upstreamAcceptsRequests) {
+      co_return folly::makeUnexpected(TrackStatusError{
+          trackStatus.requestID,
+          TrackStatusErrorCode::NOT_SUPPORTED,
+          "the track's publisher takes no requests"
+      });
     }
     if (!upstreamPublisher) {
       XLOG(DBG1) << "No upstream for track: " << trackStatus.fullTrackName;
@@ -2956,6 +3077,11 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const ForwarderRef::Identi
   XCHECK(upstreamView->publisherExec);
   if (upstreamView->isPublish) {
     // if it's publish, don't unsubscribe, just subscribeUpdate forward=false
+    if (!acceptsRequests(upstreamView->upstream)) {
+      // Nothing could resume it later either: it keeps sending, and the cache keeps it.
+      XLOG(DBG1) << "Leaving " << ftn << " forwarding: its publisher takes no requests";
+      return;
+    }
     XLOG(DBG1) << "Updating upstream subscription forward=false";
     launchUpdate(
         upstreamView->publisherExec,
@@ -2996,6 +3122,10 @@ void MoqxRelay::forwardChangedImpl(
     XLOG(DBG4) << "Ignoring forward change for " << ftn << " - publisher terminated";
     return;
   }
+  if (!acceptsRequests(upstreamView->upstream)) {
+    XLOG(DBG1) << "Ignoring forward change for " << ftn << " - its publisher takes no requests";
+    return;
+  }
   XLOG(INFO) << "Updating forward for " << ftn << " forward=" << forward;
 
   // handle non-null (checked above) implies upstream is live, so publisherExec is set.
@@ -3021,6 +3151,10 @@ void MoqxRelay::newGroupRequestedImpl(
   if (!upstreamView->forwarder.refersTo(source)) {
     XLOG(INFO) << "Ignoring NEW_GROUP_REQUEST for " << ftn
                << " from a forwarder the relay replaced";
+    return;
+  }
+  if (!acceptsRequests(upstreamView->upstream)) {
+    XLOG(DBG1) << "Ignoring NEW_GROUP_REQUEST for " << ftn << " - its publisher takes no requests";
     return;
   }
   XLOG(INFO) << "New group request detected for " << ftn;

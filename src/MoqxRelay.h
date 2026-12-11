@@ -17,6 +17,7 @@
 #include "relay/ChannelSubscriber.h"
 #include "relay/ForwarderRef.h"
 #include "relay/LocalForwarderRegistry.h"
+#include "relay/PeerRequests.h"
 #include "relay/PropertyRanking.h"
 #include "relay/RelayExecUtil.h"
 #include "stats/TrackStatsRegistry.h"
@@ -27,9 +28,13 @@
 #include <folly/ThreadLocal.h>
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
+#include <folly/futures/SharedPromise.h>
+#include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace openmoq::moqx {
@@ -114,6 +119,11 @@ public:
   // later subscriptions.
   void setAbrStatsHeader(config::AbrStatsHeaderConfig cfg) { abrStatsHeader_ = std::move(cfg); }
   const config::AbrStatsHeaderConfig& abrStatsHeader() const { return abrStatsHeader_; }
+
+  // How the relay tells whether a publisher's session may be sent requests
+  // (relay/PeerRequests.h). Replaceable because a test's session has no SETUP.
+  using PeerAcceptsRequests = std::function<bool(const moxygen::MoQSession&)>;
+  void setPeerAcceptsRequests(PeerAcceptsRequests fn) { peerAcceptsRequests_ = std::move(fn); }
 
   // Set to 0 until pause/resume forwarding callbacks are wired in PropertyRanking;
   // a non-zero value without those callbacks is just topN+N with no benefit.
@@ -614,6 +624,13 @@ private:
   moxygen::Fetch
   fetchOnSubscriberExec(moxygen::Fetch fetch, const std::shared_ptr<moxygen::MoQSession>& session);
 
+  // When `fetch` joins a SUBSCRIBE of `session` that this thread is still setting up, the
+  // setup to wait for: a joining FETCH pipelined behind its SUBSCRIBE resolves against that
+  // subscription. The setup can wait on other threads (a paused forwarder is caught up
+  // first), and until it is done the session has no subscriber to resolve against.
+  std::optional<folly::SemiFuture<folly::Unit>>
+  subscribeInProgress(moxygen::Fetch& fetch, const moxygen::MoQSession& session);
+
   // Impl methods — run on relayExec_ when set, or inline when relayExec_==nullptr.
   folly::coro::Task<SubscribeResult>
   subscribeImpl(moxygen::SubscribeRequest subReq, std::shared_ptr<moxygen::TrackConsumer> consumer);
@@ -632,7 +649,7 @@ private:
   // Must be scheduled on the publisher exec; looks the forwarder up in tlForwarders_ by FTN.
   // nullopt means no active sub, defer upstream.
   folly::coro::Task<std::optional<moxygen::TrackStatusOk>>
-  readPublisherForwarderStatus(bool hasHandle, moxygen::TrackStatus req);
+  readPublisherForwarderStatus(bool hasHandle, bool needsForwarding, moxygen::TrackStatus req);
   folly::coro::Task<void> onUpstreamConnectImpl(std::shared_ptr<moxygen::MoQSession> session);
 
   // Synchronous result of publishWithSession: the consumer the publisher writes
@@ -693,6 +710,12 @@ private:
 
   bool useLocalForwarders_{false};
   folly::ThreadLocalPtr<LocalForwarderRegistry> tlForwarders_;
+  // SUBSCRIBEs being set up on this thread, by session and Request ID (subscribeInProgress).
+  // An entry's promise is fulfilled when its setup ends; fulfilled entries are dropped by the
+  // next insert or lookup on the thread.
+  using SubscribeKey = std::pair<const moxygen::MoQSession*, uint64_t>;
+  folly::ThreadLocal<std::map<SubscribeKey, std::shared_ptr<folly::SharedPromise<folly::Unit>>>>
+      tlSubscribesInProgress_;
 
   stats::TrackStatsRegistry trackStats_;
 
@@ -704,6 +727,28 @@ private:
   // enabled; see relay/AbrStatsFilter.h. Set once at construction time by the
   // context, before any session arrives.
   config::AbrStatsHeaderConfig abrStatsHeader_;
+  PeerAcceptsRequests peerAcceptsRequests_{[](const moxygen::MoQSession& session) {
+    return openmoq::moqx::peerAcceptsRequests(session);
+  }};
+  // False only for a session whose peer granted no Request IDs; no session asks nothing.
+  bool acceptsRequests(const std::shared_ptr<moxygen::MoQSession>& session) const {
+    return !session || peerAcceptsRequests_(*session);
+  }
+  // The refusal for a SUBSCRIBE with no publisher to subscribe upstream to: none at all, or
+  // one that may not be sent the SUBSCRIBE.
+  moxygen::SubscribeError noUpstreamSubscribeError(
+      moxygen::RequestID requestID,
+      const std::shared_ptr<moxygen::MoQSession>& upstreamSession
+  ) const {
+    if (upstreamSession && !acceptsRequests(upstreamSession)) {
+      return {
+          requestID,
+          moxygen::SubscribeErrorCode::NOT_SUPPORTED,
+          "the namespace's publisher takes no requests"
+      };
+    }
+    return {requestID, moxygen::SubscribeErrorCode::DOES_NOT_EXIST, "no such namespace or track"};
+  }
   std::chrono::milliseconds activityThreshold_{kDefaultActivityThreshold};
 };
 

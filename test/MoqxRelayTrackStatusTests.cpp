@@ -203,4 +203,52 @@ TEST_P(MoQRelayTest, TrackStatusUnsubscribedRequesterReadsForwarder) {
   driveIfMultiThread();
 }
 
+// A publisher that granted no Request IDs may not be sent TRACK_STATUS. It is never paused,
+// so its forwarder is current even with nobody forwarding, and the relay answers from it.
+TEST_P(MoQRelayTest, TrackStatusOfAPublisherThatTakesNoRequestsIsAnsweredByTheRelay) {
+  relay_->setPeerAcceptsRequests([](const MoQSession&) { return false; });
+  auto publisherSession = createMockSession();
+  auto clientSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  doPublish(publisherSession, kTestTrackName);
+  EXPECT_CALL(*publisherSession, trackStatus(_)).Times(0);
+
+  TrackStatus trackStatus;
+  trackStatus.fullTrackName = kTestTrackName;
+  trackStatus.requestID = RequestID(2);
+  withSessionContext(clientSession, [&]() {
+    auto res =
+        folly::coro::blockingWait(publisherInterface()->trackStatus(trackStatus), exec_.get());
+    ASSERT_TRUE(res.hasValue());
+    EXPECT_EQ(res.value().fullTrackName, kTestTrackName);
+  });
+
+  removeSession(clientSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+// For a track only that publisher's namespace announces, nothing can answer: refused at once.
+TEST_P(MoQRelayTest, TrackStatusOnlyAPublisherThatTakesNoRequestsCouldAnswerIsRefused) {
+  relay_->setPeerAcceptsRequests([](const MoQSession&) { return false; });
+  auto publisherSession = createMockSession();
+  auto clientSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  EXPECT_CALL(*publisherSession, trackStatus(_)).Times(0);
+
+  TrackStatus trackStatus;
+  trackStatus.fullTrackName = kTestTrackName;
+  trackStatus.requestID = RequestID(2);
+  withSessionContext(clientSession, [&]() {
+    auto res =
+        folly::coro::blockingWait(publisherInterface()->trackStatus(trackStatus), exec_.get());
+    ASSERT_FALSE(res.hasValue());
+    EXPECT_EQ(res.error().errorCode, TrackStatusErrorCode::NOT_SUPPORTED);
+  });
+
+  removeSession(clientSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
 } // namespace openmoq::moqx::test
