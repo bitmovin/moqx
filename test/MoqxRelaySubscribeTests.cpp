@@ -741,6 +741,91 @@ TEST_P(MoQRelayTest, AJoiningFetchWaitsForItsSubscribeToCatchUp) {
   drainExecs(4);
 }
 
+// A joining FETCH waiting for its SUBSCRIBE's setup stops when it is cancelled (FETCH_CANCEL
+// or the session closing) instead of waiting out a setup that may take long.
+TEST_P(MoQRelayTest, AJoiningFetchWaitingForItsSubscribeCanBeCancelled) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF makes a joining FETCH wait for its SUBSCRIBE";
+  }
+
+  // The publisher on its own iothread, so this thread's SUBSCRIBE sets up a local forwarder
+  // through the relay thread.
+  auto& pubAux = makeAuxExec("pub-iothread");
+  auto* pubEvb = pubAux.evb;
+  auto publisherSession = createMockSessionOn(pubAux.exec);
+  auto subSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  SubscribeOk upstreamOk;
+  upstreamOk.requestID = RequestID(1);
+  upstreamOk.trackAlias = TrackAlias(1);
+  upstreamOk.expires = std::chrono::milliseconds(0);
+  upstreamOk.groupOrder = GroupOrder::OldestFirst;
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .WillOnce([upstreamOk](const SubscribeRequest&, std::shared_ptr<TrackConsumer>) {
+        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+        );
+      });
+  EXPECT_CALL(*publisherSession, fetch(_, _)).Times(0);
+
+  // Hold the relay thread so the SUBSCRIBE's setup cannot finish.
+  RelayGate gate(relayEvb_);
+  auto sub = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(0)),
+      createMockConsumer()
+  );
+  // Only the session executor: drive() would wait on the gated relay thread.
+  exec_->driveSessionExecOnly();
+  ASSERT_FALSE(sub.ready());
+
+  Fetch joiningFetch(RequestID(2), RequestID(0), /*joiningStart=*/0, FetchType::RELATIVE_JOINING);
+  joiningFetch.fullTrackName = kTestTrackName;
+  auto fetchResult = std::make_shared<folly::Try<Publisher::FetchResult>>();
+  auto fetchDone = std::make_shared<std::atomic<bool>>(false);
+  folly::CancellationSource cancel;
+  withSessionContext(subSession, [&]() {
+    auto task = publisherInterface()->fetch(
+        std::move(joiningFetch),
+        std::make_shared<NiceMock<MockFetchConsumer>>()
+    );
+    co_withExecutor(
+        folly::getKeepAliveToken(sessionExec()),
+        folly::coro::co_withCancellation(
+            cancel.getToken(),
+            folly::coro::co_invoke(
+                [t = std::move(task), fetchResult, fetchDone]() mutable -> folly::coro::Task<void> {
+                  *fetchResult = co_await folly::coro::co_awaitTry(std::move(t));
+                  fetchDone->store(true);
+                }
+            )
+        )
+    ).start();
+  });
+  exec_->driveSessionExecOnly();
+  ASSERT_FALSE(fetchDone->load()) << "the FETCH should wait for its SUBSCRIBE";
+
+  cancel.requestCancellation();
+  for (int i = 0; i < 5 && !fetchDone->load(); ++i) {
+    exec_->driveSessionExecOnly();
+  }
+  ASSERT_TRUE(fetchDone->load()) << "a cancelled FETCH kept waiting for its SUBSCRIBE";
+  ASSERT_TRUE(fetchResult->hasValue());
+  ASSERT_TRUE(fetchResult->value().hasError());
+  EXPECT_EQ(fetchResult->value().error().errorCode, FetchErrorCode::CANCELLED);
+
+  gate.release();
+  ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
+  if (auto handle = sub.handle()) {
+    getOrCreateMockState(subSession)->subscribeHandles.push_back(handle);
+  }
+  removeSession(subSession);
+  pubEvb->runInEventBaseThreadAndWait([&]() { removeSession(publisherSession); });
+  drainExecs(4);
+}
+
 // Regression: a second subscriber that arrives while a first subscriber's upstream
 // SUBSCRIBE is still in flight must observe the upstream-seeded largest. In
 // LocalForwarderMT the second takes the acquireLocalForwarder isNew=false fast path

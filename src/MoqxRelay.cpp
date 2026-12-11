@@ -27,6 +27,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/container/F14Set.h>
 #include <folly/coro/Collect.h>
+#include <folly/coro/DetachOnCancel.h>
 #include <moxygen/MoQFilters.h>
 #include <moxygen/MoQTrackProperties.h>
 
@@ -237,7 +238,15 @@ private:
       std::shared_ptr<moxygen::MoQSession> session,
       std::shared_ptr<moxygen::FetchConsumer> consumer
   ) {
-    co_await folly::coro::co_awaitTry(std::move(setup));
+    // The setup itself cannot be cancelled: a cancelled FETCH stops waiting and leaves it.
+    auto waited = co_await folly::coro::co_awaitTry(folly::coro::detachOnCancel(std::move(setup)));
+    if (waited.hasException<folly::OperationCancelled>()) {
+      co_return folly::makeUnexpected(moxygen::FetchError{
+          fetch.requestID,
+          moxygen::FetchErrorCode::CANCELLED,
+          "cancelled while its subscribe was set up"
+      });
+    }
     auto resolved = relay_->fetchOnSubscriberExec(std::move(fetch), session);
     co_return co_await PublisherCrossExecFilter::fetch(std::move(resolved), std::move(consumer));
   }
